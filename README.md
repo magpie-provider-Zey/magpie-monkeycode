@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" width="112" alt="MonkeyCode">
+
 # MonkeyCode · 百智云 for magpie
 
 ### 一个插件三个供应商：MonkeyCode 国内站、国际站和百智云，账号与计费各管各的，登一次百智云自动开出国内站。
