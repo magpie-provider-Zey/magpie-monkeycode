@@ -3,10 +3,12 @@
 //
 // 边界（对标 marvis pipeline/echo-model + sse）：
 //   · 只改**已知回声值**（本次请求发出去的 apiId / 目录条目的 apiId / 平台原值 /
-//     已知假标签）→ 请求进来的 magpie model id；其它值一律透传，真实换模型必须可见；
+//     旧公开 id 别名 / 已知假标签）→ 请求进来的 magpie model id；其它值一律透传，真实换模型必须可见；
 //   · 只在 2xx 且 content-type 是 json / event-stream 时启用，错误路径由 error-map 负责；
 //   · Anthropic `/messages` 以 message_stop 结束，不补 [DONE]；OpenAI 两通道缺则补；
 //   · SSE 逐行跨 chunk，不 await text()；abort 时取消上游 reader；空闲超时发错误帧。
+
+import { legacyIdsOf } from "./catalog.mjs"
 
 const FAKE_SERVED_LABELS = Object.freeze({
   "deepseek-flash": ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"],
@@ -35,7 +37,7 @@ export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], ex
 
   for (const model of Array.isArray(catalogModels) ? catalogModels : []) {
     if (model === null || typeof model !== "object") continue
-    const ids = [model.id, model.apiId, model.name, model.uuid]
+    const ids = [model.id, model.apiId, model.name, model.uuid, ...legacyIdsOf(model.id)]
       .filter((value) => typeof value === "string" && value.trim().length > 0)
     const exact = ids.includes(requested)
       || (sentModel !== undefined && ids.includes(sentModel))
@@ -53,8 +55,16 @@ export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], ex
     }
     for (const fake of FAKE_SERVED_LABELS[base] ?? []) add(fake)
   }
+  const legacyRequested = legacyIdsOf(requested)
   for (const [base, fakes] of Object.entries(FAKE_SERVED_LABELS)) {
-    if (requested === base || (sentModel && baseOf(sentModel) === base) || requested.includes(base)) {
+    const matchesBase = requested === base
+      || baseOf(requested) === base
+      || (sentModel !== undefined && baseOf(sentModel) === base)
+      || requested.includes(base)
+      || legacyRequested.some((id) => id === base || baseOf(id) === base || id.startsWith(`${base}-`))
+    if (matchesBase) {
+      // 新公开 id 请求（如 deepseek-v4.1-flash-1214）也要把旧 id / 平台原值回声映回来。
+      add(base)
       for (const fake of fakes) add(fake)
     }
   }

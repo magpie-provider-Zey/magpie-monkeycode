@@ -37,7 +37,7 @@ import { readDesktopBaizhiSession, readDesktopMonkeyCodeSession } from "./deskto
 // 账号库读盘只有一份实现（前缀判据 / 坏库 → ok:false 都在里面），见 provision.mjs。
 import { readProvisionedAccounts } from "./provision.mjs"
 import { loginWithPassword } from "./password-login.mjs"
-import { accountKeyOf, filterByTier, hideCreditTwins, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
+import { accountKeyOf, canonicalPublicId, filterByTier, hideCreditTwins, isStale, legacyIdsOf, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
 // 百智云的两件，只用于回答「窗口里读到的那枚 cookie 算不算登录完成」：
 // BAIZHI 给出控制台的 profile 端点与 cookie 名，fetchProfile 是那个只读查询本身。
 // 它们不碰百智云的推理链路，也不参与国际站的任何判断（国际站不认百智云 SSO）。
@@ -1049,14 +1049,15 @@ export function makePlugin(site) {
               // ── 把 magpie 的模型 id 换回上游认得的那串 ──────────────────
               //
               // magpie 发过来的 `model` 是**它自己的模型 id**（我们返回的 `id`，
-              // 斜杠被压成连字符，例如 `monkeycode-basic-deepseek-flash`）——
+              // 例如 `deepseek-v4.1-flash-1214` 或带档位后缀的 slug）——
               // 它不会用我们在 config 里给的 `api.id`：
               //   magpie: `api: { id: m.id ?? was?.api.id ?? key }`（m 是 config 的条目）
               // 而上游只认**平台原值**（带档位前缀的 `monkeycode-basic/deepseek-flash`）：
               //   2026-11-04 实测 —— 原值 200，slug 回 `403 Forbidden`，
               //   UUID 回 `403 Forbidden`，裸名 `deepseek-flash` 也 403。
+              // 2026-12-17 公开 id 改名后，旧 id `deepseek-flash` 仍作为请求别名映射到同一 apiId。
               //
-              // 所以这一层必须换回来。映射来源就是目录缓存（`id → apiId`）。
+              // 所以这一层必须换回来。映射来源就是目录缓存（`id → apiId`）+ 旧别名。
               // 换完**再**补 system、**再**算签名：签名覆盖的是 prompt（system），
               // 与 model 无关，但顺序上仍以「最终要发出去的 body」为准最稳。
               let requestedModel = ""
@@ -1065,25 +1066,63 @@ export function makePlugin(site) {
               let catalogModels = []
               if (text !== undefined) {
                 const byId = new Map()
+                // 反向表：上游 apiId / 公开 id / 旧别名 → 目录公开 id。
+                // 只用来决定「回显 / usage 写给客户端看的 model」，不参与改写发往上游的 model。
+                const publicByApiId = new Map()
+                const publicByAlias = new Map()
+                const rememberPublic = (alias, publicId) => {
+                  if (typeof alias !== "string" || alias.length === 0) return
+                  if (typeof publicId !== "string" || publicId.length === 0) return
+                  if (!publicByAlias.has(alias)) publicByAlias.set(alias, publicId)
+                }
                 const account = accountKeyOf({ credential })
                 const catalog = readCatalog(site.id, { account })
                 catalogModels = catalog?.models ?? []
                 if (catalog !== undefined && catalog.models.length > 0) {
-                  for (const model of catalog.models) byId.set(model.id, model.apiId)
+                  for (const model of catalog.models) {
+                    if (typeof model.id !== "string" || model.id.length === 0) continue
+                    byId.set(model.id, model.apiId)
+                    // 公开 id 改了名：旧 id（deepseek-flash 及 -pro / -credit 后缀）继续作请求别名。
+                    const canonical = canonicalPublicId(model.id, model.apiId)
+                    const publicId = canonical.length > 0 ? canonical : model.id
+                    if (typeof model.apiId === "string" && model.apiId.length > 0 && !publicByApiId.has(model.apiId)) {
+                      publicByApiId.set(model.apiId, publicId)
+                    }
+                    rememberPublic(model.id, publicId)
+                    for (const alias of [canonical, ...legacyIdsOf(model.id), ...legacyIdsOf(canonical)]) {
+                      if (typeof alias === "string" && alias.length > 0 && !byId.has(alias)) byId.set(alias, model.apiId)
+                      rememberPublic(alias, publicId)
+                    }
+                  }
                 }
                 // 目录还没拉到（登录刚完成还没落盘 / 缓存被删）时退回内置快照的映射。
                 // 少了这层兜底，magpie 会把 slug 原样发出去，上游对 slug 一律 403。
                 for (const [id, , , apiId] of site.models) {
-                  if (typeof apiId === "string" && apiId.length > 0 && !byId.has(id)) byId.set(id, apiId)
+                  if (typeof apiId !== "string" || apiId.length === 0) continue
+                  if (!byId.has(id)) byId.set(id, apiId)
+                  const publicId = canonicalPublicId(id, apiId)
+                  if (!publicByApiId.has(apiId)) publicByApiId.set(apiId, publicId)
+                  rememberPublic(id, publicId)
+                  for (const alias of legacyIdsOf(id)) {
+                    if (!byId.has(alias)) byId.set(alias, apiId)
+                    rememberPublic(alias, publicId)
+                  }
                 }
                 try {
                   const parsed = JSON.parse(text)
                   const key = typeof parsed.model === "string" ? parsed.model : ""
-                  requestedModel = key
                   wantsStream = parsed.stream === true
                   const mapped = byId.get(key)
                   const nextModel = mapped !== undefined && mapped.length > 0 ? mapped : key
                   sentModel = nextModel
+                  // magpie 传进来的 `model` 可能是 api.id（上游原值，如
+                  // `monkeycode-basic/deepseek-flash`）。回显与 usage 的 served 必须归一到
+                  // 目录公开 id（`deepseek-v4.1-flash-1214`）；只有目录里认识的同模型标签才归一，
+                  // 未知值原样透传 —— 真正换模型的响应不能被伪装成请求模型。
+                  requestedModel = publicByAlias.get(key)
+                    ?? publicByApiId.get(key)
+                    ?? publicByApiId.get(nextModel)
+                    ?? canonicalPublicId(key, nextModel)
                   if (nextModel !== key) {
                     parsed.model = nextModel
                     text = JSON.stringify(parsed)

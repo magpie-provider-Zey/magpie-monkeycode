@@ -3,6 +3,24 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-17 第四轮打磨
+
+**改了什么**
+
+- **公开模型 id 改名对齐显示名**：MonkeyCode 两站公开 id `deepseek-flash` → `deepseek-v4.1-flash-1214`（显示名 `DeepSeek V4.1 Flash 1214`，显示名的字母数字串包含 id 字母数字串，避免 magpie 前端把原始 id 小字露出来）；上游 `apiId` / 平台映射 / UUID 保持不变；目录缓存读出时迁移旧 id（保留 `-pro` / `-credit` 后缀，只读不改文件），兜底快照与 live 目录只列新公开 id；loader 同时认新 id 与旧别名 `deepseek-flash`；响应回显把平台原值、旧 id 与已知假标签映回请求的公开 id；百智云自己的 `deepseek-flash` 不受影响。
+- **回显与 usage 归一公开 id**：magpie 传给 loader 的 `body.model` 是 `api.id`（如 `monkeycode-basic/deepseek-flash`）时，回显不再把 apiId 当 `requestedModel` 写回，而是按目录缓存 / 内置快照反查成公开 id（`deepseek-v4.1-flash-1214`）；出站请求仍发 apiId；只归一目录里认识的同模型标签，真正不同的上游模型原样透传；两个 provider（monkeycode / monkeycodeintl）的流式与非流式均覆盖。
+- **探测默认模型**：`scripts/probe-live.mjs` 默认探测模型改为 `monkeycode/deepseek-v4.1-flash-1214`。
+
+**怎么验证**
+
+- `node --test`：全量离线用例 567 条（公开模型 id 改名新增 7 条：新 id 列表、旧缓存 id 迁移、旧别名路由、回显映射；回显归一新增 2 条：apiId 请求归一、真正不同上游模型透传）。
+- `node scripts/check.mjs` 离线可跑；改动文件 `node --check` 全过。
+
+**未验证**
+
+- 未执行 `magpie plugin off/on`、未重启网关、未发任何真实上游请求；运行中的 3425 是否已加载新代码未验证。
+- 真实 usage.jsonl 的 served 字段与 magpie 前端原始 id 小字消失需真机请求后确认（本轮仅离线 mock）。
+
 ## 0.2.56-dev（未发布）— 2026-12-17 第二轮打磨
 
 **改了什么**

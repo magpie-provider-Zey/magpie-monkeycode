@@ -1263,7 +1263,7 @@ const UPGRADE_NAMES_NARROWED = {
 }
 
 const BUILTIN_NAMES = {
-  "deepseek-flash": "DeepSeek V4.1 Flash 1214",
+  "deepseek-v4.1-flash-1214": "DeepSeek V4.1 Flash 1214",
   "deepseek-v4-flash": "DeepSeek-V4-Flash",
 }
 

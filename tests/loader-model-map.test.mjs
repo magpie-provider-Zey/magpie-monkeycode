@@ -27,7 +27,7 @@ process.env.MAGPIE_PLUGIN_DISABLE_BROWSER = "1"
 writeFileSync(join(dir, "monkeycode-models-monkeycodeintl.json"), JSON.stringify({
   fetchedAt: Date.now(),
   models: [{
-    id: "deepseek-flash",
+    id: "deepseek-v4.1-flash-1214",
     apiId: "monkeycode-basic/deepseek-flash",
     name: "monkeycode-basic/deepseek-flash",
     displayName: "DeepSeek V4.1 Flash 1214",
@@ -73,7 +73,17 @@ async function send(body, initExtra = {}) {
   return captured
 }
 
-test("magpie 的模型 id 被换回平台原值（带档位前缀），不是 slug", async () => {
+test("新公开 id 被换回平台原值（带档位前缀），不是 slug", async () => {
+  const captured = await send({
+    model: "deepseek-v4.1-flash-1214",
+    max_tokens: 8,
+    messages: [{ role: "user", content: "hi" }],
+  })
+  const sent = JSON.parse(captured.body)
+  assert.equal(sent.model, "monkeycode-basic/deepseek-flash")
+})
+
+test("旧公开 id deepseek-flash 仍作请求别名，路由到同一个平台原值", async () => {
   const captured = await send({
     model: "deepseek-flash",
     max_tokens: 8,
@@ -103,7 +113,7 @@ test("目录里没有的 model 原样放行（不猜、不改）", async () => {
 
 test("改完 model 之后补 system、并按最终 body 签名", async () => {
   const captured = await send({
-    model: "deepseek-flash",
+    model: "deepseek-v4.1-flash-1214",
     max_tokens: 8,
     messages: [{ role: "user", content: "hi" }],
   })
@@ -117,7 +127,7 @@ test("改完 model 之后补 system、并按最终 body 签名", async () => {
 
 test("bytes body（Uint8Array / Buffer / ArrayBuffer）先按 UTF-8 解码再映射 model、补 system、算签名", async () => {
   const payload = JSON.stringify({
-    model: "deepseek-flash",
+    model: "deepseek-v4.1-flash-1214",
     max_tokens: 8,
     messages: [{ role: "user", content: "hi" }],
   })

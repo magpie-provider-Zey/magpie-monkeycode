@@ -50,3 +50,12 @@
   - `src/monkeycode-credits.ts`：网页会话换网关凭据的接口、钱包 / 订阅 / 签到接口、PoW 验证题算法（`prng` / `solveOne`）
   - `src/monkeycode-browser-login.mjs`：受控浏览器轮询会话 cookie、401 继续等用户登录的判据
 - 协议说明另见上游：[chaitin/MonkeyCode](https://github.com/chaitin/MonkeyCode)（AGPL-3.0，与本插件无隶属关系）
+
+## 本仓库的本地改动
+
+本仓库是 [magpie-provider-Zey](https://github.com/magpie-provider-Zey) 下的独立私有分支，基线来自
+github:MYCF711/magpie-monkeycode @ b3d6db9（0.2.55）。2026-12-17 第四轮打磨在基线之上改写了以下内容（均为本仓库原创，未复制第三方代码）：
+
+- 公开模型 id 改名对齐显示名（MonkeyCode 两站 `deepseek-flash` → `deepseek-v4.1-flash-1214`；旧 id 作请求别名；上游 apiId / UUID 不变；百智云自己的 `deepseek-flash` 不改名）
+- 响应回显与 usage 的 served 归一为目录公开 id（即使 magpie 传入的 `body.model` 是 apiId），真正不同的上游模型原样透传
+- 兜底快照与 `scripts/probe-live.mjs` 默认模型同步为新公开 id

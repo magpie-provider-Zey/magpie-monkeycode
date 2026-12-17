@@ -30,13 +30,18 @@ async function withDir(fn) {
 test("sites 兜底快照：只留实测可用条目、带 apiId、上下文统一 1M、无旧计费后缀", async () => {
   const { SITES } = await import("../src/sites.mjs")
   const models = SITES.monkeycode.models
-  assert.deepEqual(models.map(([id]) => id), ["deepseek-flash", "deepseek-v4-flash"], "absent 的 glm-5 / deepseek-v4-pro 已移出")
+  assert.deepEqual(models.map(([id]) => id), ["deepseek-v4.1-flash-1214", "deepseek-v4-flash"], "只列新公开 id；absent 的 glm-5 / deepseek-v4-pro 已移出")
   assert.equal(models[0][1], "DeepSeek V4.1 Flash 1214")
+  assert.equal(models[0][3], "monkeycode-basic/deepseek-flash", "旧 id 对应的上游 apiId 保持平台原值")
   for (const [id, name, context, apiId] of models) {
     assert.ok(typeof apiId === "string" && apiId.startsWith("monkeycode-basic/"), `${id} 必须带平台原值 apiId`)
     assert.equal(context, 1_048_576)
     assert.equal(/每日额度|积分/.test(name), false)
+    const alnum = (text) => text.replace(/[^A-Za-z0-9]/g, "").toLowerCase()
+    assert.ok(alnum(name).includes(alnum(id)), `${id} 的显示名 ${name} 必须包含 id 字母数字串`)
   }
+  assert.equal(SITES.monkeycode.models.some(([id]) => id === "deepseek-flash"), false, "旧公开 id 不再列进兜底快照")
+  assert.equal(SITES.monkeycodeintl.models[0][0], "deepseek-v4.1-flash-1214", "国际站同样用新公开 id")
 })
 
 test("entryOf 读平台 thinking_enabled / toolcall，未知能力不编", () => {
@@ -93,9 +98,12 @@ test("configModels：capabilities.reasoning 跟 thinking_enabled；thinkingLevel
     const cfg = { provider: {} }
     await plugin.config(cfg)
     const models = cfg.provider.monkeycodeintl.models
-    assert.equal(models["deepseek-flash"].capabilities.reasoning, true)
-    assert.equal(models["deepseek-flash"].capabilities.toolcall, true)
-    assert.deepEqual(Object.keys(models["deepseek-flash"].variants), ["low", "high"])
+    assert.equal(models["deepseek-flash"], undefined, "旧公开 id 不再出现在模型表里")
+    assert.equal(models["deepseek-v4.1-flash-1214"].capabilities.reasoning, true)
+    assert.equal(models["deepseek-v4.1-flash-1214"].capabilities.toolcall, true)
+    assert.deepEqual(Object.keys(models["deepseek-v4.1-flash-1214"].variants), ["low", "high"])
+    assert.equal(models["deepseek-v4.1-flash-1214"].apiId, "monkeycode-basic/deepseek-flash", "apiId 保持平台原值")
+    assert.equal(models["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214")
     assert.equal(models["glm-5-3-flash"].capabilities.reasoning, false)
     assert.deepEqual(models["glm-5-3-flash"].variants, {})
   })
@@ -112,7 +120,8 @@ test("writeCatalog 原子写 + last-good：主文件损坏仍能读出上一份�
     writeFileSync(file, '{"fetchedAt":1,"models":[{"id":"deep', "utf8")
     const recovered = readCatalog("monkeycode")
     assert.ok(recovered, "主文件坏了要退回 last-good")
-    assert.equal(recovered.models[0].id, "deepseek-flash")
+    assert.equal(recovered.models[0].id, "deepseek-v4.1-flash-1214", "读出的公开 id 已迁成新 slug")
+    assert.equal(recovered.models[0].apiId, "monkeycode-basic/deepseek-flash", "apiId 原样保留")
     const leftovers = readFileSync(file, "utf8")
     assert.equal(leftovers.includes('"id":"deep'), true, "读不写回、不修主文件")
   })
@@ -170,4 +179,41 @@ test("refreshCatalog single-flight：同账号并发只发一轮目录请求；�
       else process.env.MAGPIE_MONKEYCODE_PROBE = prevProbe
     }
   })
+})
+
+test("live 目录输出：两站旧缓存也只在 config / provider.models 里列出新公开 id", async () => {
+  const entry = await import("../index.mjs")
+  for (const [provider, factory] of [
+    ["monkeycode", entry.MonkeyCodeAuthPlugin],
+    ["monkeycodeintl", entry.MonkeyCodeIntlAuthPlugin],
+  ]) {
+    await withDir(async () => {
+      writeCatalog(provider, [
+        {
+          id: "deepseek-flash",
+          apiId: "monkeycode-basic/deepseek-flash",
+          name: "monkeycode-basic/deepseek-flash",
+          protocol: "anthropic",
+          context: 1048576,
+          output: 32000,
+          image: false,
+          free: false,
+          hidden: false,
+          verdict: "ok",
+        },
+      ], { tier: "basic" })
+      const plugin = await factory({ client: {} })
+      const config = { provider: {} }
+      await plugin.config(config)
+      for (const table of [
+        config.provider[provider].models,
+        await plugin.provider.models({ models: {} }),
+      ]) {
+        assert.deepEqual(Object.keys(table), ["deepseek-v4.1-flash-1214"])
+        assert.equal(table["deepseek-v4.1-flash-1214"].apiId, "monkeycode-basic/deepseek-flash")
+        assert.equal(table["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214")
+        assert.equal(table["deepseek-flash"], undefined, "旧公开 id 不得出现在模型表里")
+      }
+    })
+  }
 })

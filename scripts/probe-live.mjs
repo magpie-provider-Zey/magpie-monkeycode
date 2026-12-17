@@ -9,7 +9,7 @@
 // 退出码 0 = HTTP 200 且回声检查通过；1 = 否则。
 
 const url = process.env.MAGPIE_PROBE_URL || "http://127.0.0.1:3426/v1/chat/completions"
-const model = process.argv[2] || "monkeycode/deepseek-flash"
+const model = process.argv[2] || "monkeycode/deepseek-v4.1-flash-1214"
 const stream = process.argv[3] === "stream"
 const out = {
   requested: model,

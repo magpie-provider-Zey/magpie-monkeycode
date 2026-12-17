@@ -35,7 +35,9 @@ const DEEPSEEK_CONTEXT = 1_048_576
  * - `apiId` 用平台原值（带 basic 档位前缀）：任何档位账号都能走 basic 前缀，
  *   而 loader 需要它把 magpie 的 slug 换回上游认得的那串（否则 403）；
  * - 上下文统一按现行 catalog 口径：仅 deepseek flash 系列 1M；
- * - 显示名与 catalog.mjs 的 DISPLAY_NAME_OVERRIDES 对齐（deepseek-flash = 1214）。
+ * - 公开模型 id 用与显示名对齐的干净 slug（`deepseek-v4.1-flash-1214` = 1214），
+ *   旧 id `deepseek-flash` 只作请求别名（loader 里仍认），不再列进模型表；
+ * - 显示名与 catalog.mjs 的 DISPLAY_NAME_OVERRIDES 对齐。
  *
  * ⚠ **magpie 的模型 id 里不能出现 `/`**（2026-11-03 真机踩到）：magpie 把
  * `<a>/<b>` 读成「provider a 的模型 b」，于是 `monkeycode-basic/deepseek-flash`
@@ -44,7 +46,7 @@ const DEEPSEEK_CONTEXT = 1_048_576
  * 无法列出它」）。所以 magpie 里用连字符压平的 id，上游真实 id 交给 `apiId`。
  */
 const MODELS = [
-  ["deepseek-flash", "DeepSeek V4.1 Flash 1214", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-flash"],
+  ["deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-flash"],
   ["deepseek-v4-flash", "DeepSeek-V4-Flash", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-v4-flash"],
 ]
 

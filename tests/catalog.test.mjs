@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { entryOf, fetchCatalog } from "../src/monkeycode/catalog.mjs"
+import { entryOf, fetchCatalog, prettyModelName } from "../src/monkeycode/catalog.mjs"
 
 const site = { id: "monkeycode", platformBaseUrl: "https://monkeycode-ai.com", gatewayBaseUrl: "https://proxy.monkeycode-ai.com/v1" }
 
@@ -43,6 +43,45 @@ test("entryOf：UUID 进 apiId，model 名压成 slug；三种协议都收、隐
   // 没见过的协议名不猜。
   assert.equal(entryOf({ id: "g1", model: "y", interface_type: "gemini" }), undefined)
   assert.equal(entryOf({ model: "y" }), undefined, "没有 id 的条目不能用")
+})
+
+test("公开 id：deepseek-flash → deepseek-v4.1-flash-1214，apiId / UUID 保持平台原值", () => {
+  const base = { id: "8ca0c30e-08ac-42d5-a4db-584d52fabe98", interface_type: "anthropic", context_limit: 200000, output_limit: 32000 }
+  for (const model of ["deepseek-flash", "monkeycode-basic/deepseek-flash", "monkeycode-pro/deepseek-flash", "monkeycode-ultra/deepseek-flash"]) {
+    const entry = entryOf({ ...base, model })
+    assert.equal(entry.id, "deepseek-v4.1-flash-1214", `${model} 的公开 id 必须是干净 slug`)
+    assert.equal(entry.apiId, model, "apiId 保持平台原值（带档位前缀）")
+    assert.equal(entry.uuid, base.id, "UUID 保持原样")
+    assert.equal(entry.name, model, "缓存 name 仍存平台原值")
+    assert.equal(entry.displayName, "DeepSeek V4.1 Flash 1214")
+    const alnum = (text) => text.replace(/[^A-Za-z0-9]/g, "").toLowerCase()
+    assert.ok(alnum(entry.displayName).includes(alnum(entry.id)), "显示名必须包含 id 的字母数字串")
+  }
+  // 相邻的 deepseek-v4-flash 不改名（它是较早的 V4，不是 1214）。
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-v4-flash" }).id, "deepseek-v4-flash")
+  // 显示名覆盖表也认新公开 id。
+  assert.equal(prettyModelName("deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash 1214")
+})
+
+test("fetchCatalog：deepseek-flash 的档位 / 积分条目只输出新公开 id，旧 id 不再出现", async () => {
+  const result = await fetchCatalog("c", site, {
+    fetchImpl: async () => Response.json({
+      data: [
+        { id: "credit-u", model: "deepseek-flash", interface_type: "anthropic" },
+        { id: "basic-u", model: "monkeycode-basic/deepseek-flash", interface_type: "anthropic", context_limit: 200000 },
+        { id: "pro-u", model: "monkeycode-pro/deepseek-flash", interface_type: "anthropic", context_limit: 200000 },
+      ],
+    }),
+  })
+  assert.equal(result.ok, true)
+  const ids = result.models.map((model) => model.id)
+  assert.deepEqual(ids, ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-pro", "deepseek-v4.1-flash-1214-credit"])
+  assert.equal(ids.includes("deepseek-flash"), false, "旧公开 id 不得出现在目录输出")
+  assert.deepEqual(
+    result.models.map((model) => model.apiId).sort(),
+    ["deepseek-flash", "monkeycode-basic/deepseek-flash", "monkeycode-pro/deepseek-flash"],
+    "apiId 仍是平台原值",
+  )
 })
 
 test("fetchCatalog 用 cookie 认证，保留隐藏条目并按上游 id 去重", async () => {
@@ -99,6 +138,7 @@ test("prettyModelName：只输出模型名，不再往名字里写计费方式",
   assert.equal(prettyModelName("qwen3.6-plus"), "Qwen3.6-Plus")
   assert.equal(prettyModelName("minimax-m2.5"), "MiniMax-M2.5")
   assert.equal(prettyModelName("deepseek-flash"), "DeepSeek V4.1 Flash 1214", "官方 model id 对齐：deepseek-flash = V4.1 Flash")
+  assert.equal(prettyModelName("deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash 1214", "新公开 id 也命中同一显示名")
   assert.equal(prettyModelName("deepseek-v4-flash"), "DeepSeek-V4-Flash", "带 v4- 的是较早的 V4")
   assert.equal(prettyModelName("monkeycode-basic/deepseek-flash"), "DeepSeek V4.1 Flash 1214", "档位前缀不影响覆盖表命中")
   assert.equal(prettyModelName(""), "")
@@ -188,6 +228,7 @@ test("上下文窗口：只有实测过 1M 的 deepseek flash 系列按下限 1M
   assert.equal(entryOf({ ...base, model: "deepseek-flash" }, quietLookup).context, 1048576)
   assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-flash" }, quietLookup).context, 1048576)
   assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-v4-flash" }, quietLookup).context, 1048576)
+  assert.equal(entryOf({ ...base, model: "deepseek-v4.1-flash-1214" }, quietLookup).context, 1048576, "新公开 id 也保留 1M 窗口")
   assert.equal(KNOWN_CONTEXT, 1048576)
   // 平台给得更大时不被压小。
   assert.equal(entryOf({ ...base, model: "deepseek-flash", context_limit: 2000000 }, quietLookup).context, 2000000)
@@ -498,10 +539,12 @@ test("readCatalog ⑤：旧缓存的「基础档/专业档/旗舰档」读出即
       ],
     )
     // 除了 displayName（和补上的 protocol 默认值），其它字段一个字都不许动（uuid 还要用来区分记录）。
+    // 唯一例外：旧公开 id `deepseek-flash` 读时迁成新 slug（见 canonicalPublicId），只读不改文件。
     assert.deepEqual(
       catalog.models,
       models.map((model) => ({
         ...model,
+        id: model.id === "deepseek-flash" ? "deepseek-v4.1-flash-1214" : model.id,
         protocol: "anthropic",
         displayName: model.displayName
           .replace(/ · 基础档$/, "")
@@ -539,10 +582,10 @@ test("readCatalog + filterByTier：重算后的目录照常去重（积分孪生
         const escaped = filterByTier(readCatalog("monkeycode").models, "basic")
         assert.deepEqual(
           idsOf(escaped),
-          ["monkeycode-basic-glm-5-3-flash", "deepseek-flash", "monkeycode-basic-deepseek-flash"],
+          ["monkeycode-basic-glm-5-3-flash", "deepseek-v4.1-flash-1214", "monkeycode-basic-deepseek-flash"],
         )
         // 逃生阀下重算照样生效（改名与去重是两件事）。
-        assert.equal(escaped.find((model) => model.id === "deepseek-flash").displayName, "DeepSeek V4.1 Flash 1214")
+        assert.equal(escaped.find((model) => model.id === "deepseek-v4.1-flash-1214").displayName, "DeepSeek V4.1 Flash 1214")
         assert.equal(escaped.find((model) => model.id === "monkeycode-basic-deepseek-flash").displayName, "DeepSeek V4.1 Flash 1214")
       })
     } finally {
@@ -555,4 +598,42 @@ test("readCatalog + filterByTier：重算后的目录照常去重（积分孪生
     assert.equal(onDisk.models.length, 5)
     assert.equal(models.length, 5, "夹具本身也是 5 条")
   })
+})
+
+test("readCatalog：旧公开 id 含 -pro / -credit 后缀迁成新 slug，apiId 不变且只读", async () => {
+  const { readCatalog } = await import("../src/monkeycode/catalog.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "magpie-catalog-id-migrate-"))
+  const previous = process.env.MAGPIE_MONKEYCODE_CACHE_DIR
+  process.env.MAGPIE_MONKEYCODE_CACHE_DIR = dir
+  const models = [
+    { id: "deepseek-flash", apiId: "monkeycode-basic/deepseek-flash", name: "monkeycode-basic/deepseek-flash", protocol: "anthropic" },
+    { id: "deepseek-flash-pro", apiId: "monkeycode-pro/deepseek-flash", name: "monkeycode-pro/deepseek-flash", protocol: "anthropic" },
+    { id: "deepseek-flash-credit", apiId: "deepseek-flash", name: "deepseek-flash", protocol: "anthropic" },
+    { id: "deepseek-v4-flash", apiId: "monkeycode-basic/deepseek-v4-flash", name: "monkeycode-basic/deepseek-v4-flash", protocol: "anthropic" },
+  ]
+  const file = join(dir, "monkeycode-models-monkeycodeintl.json")
+  writeFileSync(file, JSON.stringify({ fetchedAt: 1, tier: "basic", models }))
+  try {
+    const before = readFileSync(file, "utf8")
+    const catalog = readCatalog("monkeycodeintl")
+    assert.ok(catalog)
+    assert.deepEqual(catalog.models.map((model) => model.id), [
+      "deepseek-v4.1-flash-1214",
+      "deepseek-v4.1-flash-1214-pro",
+      "deepseek-v4.1-flash-1214-credit",
+      "deepseek-v4-flash",
+    ])
+    assert.deepEqual(catalog.models.map((model) => model.apiId), [
+      "monkeycode-basic/deepseek-flash",
+      "monkeycode-pro/deepseek-flash",
+      "deepseek-flash",
+      "monkeycode-basic/deepseek-v4-flash",
+    ])
+    assert.equal(catalog.models[0].displayName, "DeepSeek V4.1 Flash 1214")
+    assert.equal(readFileSync(file, "utf8"), before, "读时迁移不许改写缓存文件")
+  } finally {
+    if (previous === undefined) delete process.env.MAGPIE_MONKEYCODE_CACHE_DIR
+    else process.env.MAGPIE_MONKEYCODE_CACHE_DIR = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

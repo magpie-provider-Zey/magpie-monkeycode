@@ -44,7 +44,7 @@ export const KNOWN_CONTEXT = 1_048_576
  * 其余 anthropic 模型（minimax / kimi / hy3 / glm / qwen / deepseek-v4-pro 等）
  * 没有 1M 证据，照平台值或模型库查表值，报大了上游 400 等于模型不可用。
  */
-const ONE_MILLION_BASE = /^deepseek-(?:v4-)?flash(?:-[a-z0-9.]+)*$/i
+const ONE_MILLION_BASE = /^deepseek-(?:v4(?:\.\d+)?-)?flash(?:-[a-z0-9.]+)*$/i
 
 /** 缓存多久算过期（毫秒）。 */
 export const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -128,13 +128,18 @@ const TIERS = Object.freeze({
  *   · `deepseek-v4-flash`  → `DeepSeek-V4-Flash`
  * 版本出处：2026-12-17 统一指纹（模型实验室 3489 串行、每模型 3 样本）判定
  * MonkeyCode 国内站 `deepseek-flash` 为 1214（99.6%）、国际站为 1214（96.8%）；
- * 2026-12-15 两站还是 1017（99.7% / 99.3%）。宿主已把显示名改成
- * `DeepSeek V4.1 Flash 1214`，插件内覆盖同步对齐；模型 id 不动。
+ * 2026-12-15 两站还是 1017（99.7% / 99.3%）。
+ *
+ * 2026-12-17 起公开模型 id 改为与显示名一一对应的干净 slug
+ * （`deepseek-flash` → `deepseek-v4.1-flash-1214`，见 PUBLIC_ID_OVERRIDES）：
+ * 显示名的字母数字串必须包含 id 的字母数字串，否则 magpie 前端会把原始 id 小字露出来。
+ * 旧 id `deepseek-flash` 仍作为请求别名兼容，不再出现在模型表里。
  *
  * ⚠ 表里只放**有出处**的条目。拿不准的不要写进来 —— 名字写错比不写更糟。
  */
 const DISPLAY_NAME_OVERRIDES = Object.freeze({
   "deepseek-flash": "DeepSeek V4.1 Flash 1214",
+  "deepseek-v4.1-flash-1214": "DeepSeek V4.1 Flash 1214",
   "deepseek-v4-flash": "DeepSeek-V4-Flash",
 })
 
@@ -177,6 +182,61 @@ function slugOf(raw) {
     .trim()
     .replace(/[^A-Za-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
+}
+
+/**
+ * 公开模型 id 改名表（2026-12-17）：键是上游 base 名（去掉档位前缀后的 slug），
+ * 值是干净的新公开 slug。新 id 与显示名一一对应，避免 magpie 前端因「显示名不含
+ * id 字母数字」把原始 id 小字露出来；上游真实 id 仍在 apiId 里，旧 id 只作请求别名。
+ *
+ * ⚠ 只影响 MonkeyCode 两站；百智云自己的 `deepseek-flash` 在 src/baizhi/ 下，
+ * 不读这张表，也不改名。
+ */
+export const PUBLIC_ID_OVERRIDES = Object.freeze({
+  "deepseek-flash": "deepseek-v4.1-flash-1214",
+})
+
+/**
+ * 取旧公开 id 别名：把新公开 id 前缀换回旧 slug，保留 `-pro` / `-credit` 等后缀。
+ * 例：`deepseek-v4.1-flash-1214` → `["deepseek-flash"]`；
+ *     `deepseek-v4.1-flash-1214-credit` → `["deepseek-flash-credit"]`。
+ */
+export function legacyIdsOf(publicId) {
+  const id = typeof publicId === "string" ? publicId.trim() : ""
+  if (id.length === 0) return []
+  const aliases = []
+  for (const [legacy, current] of Object.entries(PUBLIC_ID_OVERRIDES)) {
+    if (id === current) aliases.push(legacy)
+    else if (id.startsWith(`${current}-`)) aliases.push(`${legacy}${id.slice(current.length)}`)
+  }
+  return aliases
+}
+
+/**
+ * 把旧的公开 id 规范成当前公开 id（保留后缀）；已经是新 id 或不认识的原样返回。
+ * 用于老缓存读时迁移：cache 里可能还是 `deepseek-flash` / `deepseek-flash-pro`。
+ */
+export function canonicalPublicId(id, apiId = "") {
+  const current = typeof id === "string" ? id.trim() : ""
+  if (current.length === 0) return current
+  for (const [legacy, target] of Object.entries(PUBLIC_ID_OVERRIDES)) {
+    if (current === legacy) return target
+    if (current.startsWith(`${legacy}-`)) return `${target}${current.slice(legacy.length)}`
+  }
+  // apiId 的 base 命中覆盖表、而 id 恰好就是旧 base slug 时也换掉（老缓存的另一种形态）。
+  if (typeof apiId === "string" && apiId.length > 0) {
+    const baseSlug = slugOf(baseOf(apiId))
+    const target = PUBLIC_ID_OVERRIDES[baseSlug]
+    if (target !== undefined && current === baseSlug) return target
+  }
+  return current
+}
+
+/** 由上游 service model 字段算公开 id：去掉档位前缀、压成 slug，再套改名表。 */
+function publicIdOf(upstream) {
+  const baseSlug = slugOf(baseOf(upstream))
+  if (baseSlug.length === 0) return ""
+  return PUBLIC_ID_OVERRIDES[baseSlug] ?? baseSlug
 }
 
 /**
@@ -286,8 +346,10 @@ export function entryOf(raw, { contextLookup = lookupModelContext } = {}) {
   // 的 `name` 并盖掉插件给的名字。带前缀的 id（`monkeycode-basic-deepseek-flash`）
   // 2026-12-09 实测被猜成 `GPT-5.1`、`monkeycode-basic-kimi-k2-5` 被猜成 `GPT-5` ——
   // 列表上就变成「GPT 挂在 DeepSeek 分组下」。去掉前缀后 id 与上游一致，宿主才对得上。
+  // 2026-12-17 起再套公开 id 改名表：`deepseek-flash` → `deepseek-v4.1-flash-1214`，
+  // 让 id 与显示名的字母数字一一对应（旧 id 仍在 loader 里作请求别名）。
   // 档位撞名（同一 base 有 basic/pro 两条）由 fetchCatalog 加档位后缀区分。
-  const id = slugOf(baseOf(upstream)) || slugOf(uuid)
+  const id = publicIdOf(upstream) || slugOf(uuid)
   if (id.length === 0) return undefined
   const platformContext = Number.isFinite(Number(raw.context_limit)) ? Number(raw.context_limit) : 0
   // 平台的 context_limit 是**软配置**，不是硬限制：2026-11-04 实测
@@ -380,8 +442,8 @@ export async function fetchCatalog(cookie, site, { fetchImpl = fetch, timeoutMs 
   const models = []
   // id → entry。用 Map 而不是 Set：slug 撞了要能拿到原来那条判断「是不是同一个模型」。
   const seen = new Map()
-  // 命名顺序：带档位的条目先占 base 名（`deepseek-flash`），无前缀的积分入口再让位
-  // （`deepseek-flash-credit`）。不先排序的话谁先到谁占名，id 会随平台下发顺序漂 ——
+  // 命名顺序：带档位的条目先占 base 名（`deepseek-v4.1-flash-1214`），无前缀的积分入口再让位
+  // （`deepseek-v4.1-flash-1214-credit`）。不先排序的话谁先到谁占名，id 会随平台下发顺序漂 ——
   // 用户会看到 `gpt-5-5-ab32b3` 这种 uuid 尾巴。
   const tierRank = (raw) => {
     const tier = tierOf(typeof raw?.model === "string" ? raw.model : "")
@@ -477,9 +539,18 @@ function parseCatalogFile(file) {
       // 老缓存（0.2.50 之前）没有 protocol 字段 —— 那时候只收 anthropic，所以补默认值。
       // 少了这一步，升级后第一批请求会把 `undefined` 当 npm 用。
       const protocol = PROTOCOLS.has(model.protocol) ? model.protocol : "anthropic"
+      const canonicalId = typeof model.id === "string" && model.id.length > 0
+        ? canonicalPublicId(model.id, source)
+        : model.id
       const renameNeeded = displayName.length > 0 && displayName !== model.displayName
-      if (!renameNeeded && protocol === model.protocol) return model
-      return { ...model, ...(displayName.length > 0 ? { displayName } : {}), protocol }
+      const idChanged = canonicalId !== model.id
+      if (!renameNeeded && !idChanged && protocol === model.protocol) return model
+      return {
+        ...model,
+        ...(idChanged ? { id: canonicalId } : {}),
+        ...(displayName.length > 0 ? { displayName } : {}),
+        protocol,
+      }
     })
     return {
       fetchedAt: Number(parsed.fetchedAt) || 0,
@@ -505,6 +576,9 @@ function readCatalogFile(file) {
  * 老缓存里的旧标签（`· 基础档`）会一直顶在 magpie 的模型列表上，而这份缓存要 6 小时
  * 才过期（还得等平台上登录态可用）。显示名只由 `apiId` / `name` 决定，随时能重算 ——
  * 改文案不该要求用户重拉目录。
+ *
+ * 旧公开 id（`deepseek-flash` / `deepseek-flash-pro` / `deepseek-flash-credit`）也在这里
+ * 迁成新 slug（`deepseek-v4.1-flash-1214…`），同样只读不改文件；目录输出只列新公开 id。
  *
  * `account` 给了先读该账号的隔离文件；没有再退回共享文件（若共享文件标了别的账号则不串）。
  */
