@@ -33,7 +33,7 @@
 - 三个供应商各自登录态、各自计费，互不覆盖。国内站与百智云是“一份身份两处通用”，但账号与余额仍是两套。
 - **网关请求签名**：MonkeyCode 的网关要求每个请求带 `X-OhMyAgent-Signature`；插件把模型 id 换回平台原值、补 system / instructions 之后，按最终请求体重算签名。
 - 推理报文按 Anthropic Messages API（`/v1/messages`）；平台目录里的模型全量上架，含 OpenAI Responses / Chat Completions 协议。
-- **响应回声与 SSE 规范化**：2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId、已知假标签）改回请求的 magpie 模型 id，未知值一律透传；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 自动补齐、Anthropic 通道不误补；`reasoning_content` 与 `reasoning` 双写。
+- **响应回声与 SSE 规范化**：2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId、旧公开 id 别名、已知假标签）归一为目录公开模型 id（即使 magpie 传进来的 `body.model` 是 apiId，如 `monkeycode-basic/deepseek-flash` → `deepseek-v4.1-flash-1214`）；未知值一律透传，真正换模型仍会暴露；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 自动补齐、Anthropic 通道不误补；`reasoning_content` 与 `reasoning` 双写。
 - **错误分类与请求韧性**：401 带 `X-Magpie-Sign-In: expired`，402 额度（`kept`），403 区分签名 / 风控 / 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次，`Retry-After` 超过上限不空等；响应头超时 60 秒、SSE 空闲超时 300 秒（没有整条流的 300 秒硬墙钟），错误文本统一脱敏。
 - **多账号按序兜底**：勾几个账号就排几个号，前一个额度用完自动换下一个。
 - 模型目录跟随平台上下架；接口抖动时退回上次快照，不会把列表清空。
@@ -214,7 +214,7 @@ docs/                        协议、计费、邀请与自动开通的取证文
 - 自动签到 / 浏览器自动领积分 / 点选验证码代解默认关闭；不开时 `checkin` 只返回 `inactive`，不发任何请求。
 - 百智云点选验证码只在显式开启 `captcha_solve` 时交给 magpie 识图模型；识图判错会换图重试有限轮，仍失败如实报 `captcha`。
 - 目录缓存 TTL 6 小时；刷新失败保留旧缓存与 `last-good` 副本，不把列表清空。
-- 响应 `model` 回声只改写本次请求的已知值（apiId / 平台原值 / 已知假标签）；未知值透传，真实换模型仍会暴露。
+- 响应 `model` 回声只改写本次请求的已知值（apiId / 平台原值 / 旧公开 id 别名 / 已知假标签），并归一为目录公开 id；未知值透传，真实换模型仍会暴露。
 - 长流按 SSE 空闲超时（默认 300 秒，有新字节即重置）判定，没有整条流的硬墙钟。
 - 自动开通用的是已保存的国内站邀请码（`monkeycode-invite.json`）；「从本机客户端导入」没有输入框，只能沿用已保存的码。
 - 「从本机客户端导入」要求桌面版已登录成功并把会话写到本机；桌面版服务器是国内站 / 国际站二选一，装的是另一站时会提示“桌面客户端登录的是另一个站点”。
