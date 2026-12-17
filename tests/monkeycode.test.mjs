@@ -18,7 +18,7 @@ import {
 import {
   normalizeCookie, prng, solveChallenge, unwrapEnvelope,
 } from "../src/monkeycode/credits.mjs"
-import { makePlugin } from "../src/monkeycode/runtime.mjs"
+import { makePlugin, _internal } from "../src/monkeycode/runtime.mjs"
 
 const site = SITES.monkeycode
 const credential = { access_token: "oma_abcdefghijklmnopqrstuvwxyz0123", signing_secret: "s".repeat(48) }
@@ -202,6 +202,45 @@ test("额度：平台取消基础用户日额度（daily_token_limit = 0）不�
       usage.windows.some((w) => w.aside !== true && (w.used !== undefined || w.balance !== undefined)),
       "必须留一条可路由窗口",
     )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("额度：网页会话 401 时给可行动提示（推理仍可用），只读一次钱包、不判账号失效", async () => {
+  const withCookie = { ...credential, session_cookie: "monkeycode_ai_session=expired", user_id: "u401" }
+  const urls = []
+  const fetchImpl = async (url) => {
+    urls.push(String(url))
+    return new Response("未授权", { status: 401 })
+  }
+  const usage = await _internal.readUsage(site, withCookie, fetchImpl)
+  assert.match(usage.error, /网页登录态已失效（HTTP 401）/)
+  assert.match(usage.error, /推理凭据仍可用/, "必须区分推理可用与网页会话失效")
+  assert.match(usage.error, /重新登录/)
+  assert.equal(usage.error.includes("请确认浏览器窗口里已经完成登录"), false, "已登录账号的会话过期不能再说「请确认完成登录」")
+  assert.equal(usage.windows.length, 0)
+  assert.equal(urls.length, 1, "钱包 401 后不再打订阅 / 流水")
+  assert.ok(urls[0].endsWith("/api/v1/users/wallet"))
+})
+
+test("签到：网页会话 401 时直接失败并说明推理仍可用，不进入 challenge / redeem / 写请求", async () => {
+  const plugin = await makePlugin(site)({ client: {}, magpie: { option: (_p, key) => key === "auto_checkin" } })
+  const auth = { type: "api", key: JSON.stringify({ ...credential, session_cookie: "monkeycode_ai_session=expired", user_id: "u401b" }) }
+  const seen = []
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const href = String(url)
+    seen.push(`${href}`)
+    return new Response("未授权", { status: 401 })
+  }
+  try {
+    const outcome = await plugin.auth.checkin(async () => auth)
+    assert.equal(outcome.outcome, "failed")
+    assert.match(outcome.message, /网页登录态已失效（HTTP 401）/)
+    assert.match(outcome.message, /推理仍可用/)
+    assert.equal(seen.some((href) => href.includes("/captcha/")), false, "会话失效后不得再算 PoW / 打 redeem")
+    assert.equal(seen.every((href) => href.includes("/api/v1/users/wallet")), true, "只允许签到状态与钱包两个读请求")
   } finally {
     globalThis.fetch = original
   }

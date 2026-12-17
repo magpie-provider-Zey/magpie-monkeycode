@@ -380,7 +380,16 @@ async function readUsage(site, credential, fetchImpl, { now, account } = {}) {
     }
   }
   const wallet = await fetchWallet(cookie, site, { fetchImpl })
-  if (!wallet.ok) return { error: wallet.error, windows: [] }
+  if (!wallet.ok) {
+    if (wallet.status === 401 || wallet.status === 403) {
+      return {
+        error: `网页登录态已失效（HTTP ${wallet.status}）—— 推理凭据仍可用；`
+          + `额度 / 积分 / 签到需要重新登录刷新网页会话。${reloginHint(site)}`,
+        windows: [],
+      }
+    }
+    return { error: wallet.error, windows: [] }
+  }
   // 订阅档位与「今日消耗」互不依赖 —— 一起发，别让额度卡片为两条辅助读数付两倍延迟。
   // 两者都不会抛；今日消耗再兜一层 ok:false，失败就当没有这条窗口。
   const [plan, todaySpend] = await Promise.all([

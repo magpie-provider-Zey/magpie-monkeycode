@@ -147,6 +147,13 @@ test("createSseStream：OpenAI 通道缺 [DONE] 补；Anthropic 通道不误补"
   assert.equal(anthropic.includes("[DONE]"), false, "Anthropic 以 message_stop 结束，不能补 [DONE]")
 })
 
+test("createSseStream：末行没有换行符时，补 [DONE] 前先补换行，不能粘在 JSON 后面", async () => {
+  const one = await readAll(createSseStream(streamOf(['data: {"a":1}']), { echoMap: new Map(), needsDone: true }))
+  assert.equal(one, 'data: {"a":1}\ndata: [DONE]\n\n')
+  const multi = await readAll(createSseStream(streamOf(['data: {"a":1}\n\ndata: {"b":2}']), { echoMap: new Map(), needsDone: true }))
+  assert.equal(multi, 'data: {"a":1}\n\ndata: {"b":2}\ndata: [DONE]\n\n')
+})
+
 test("createSseStream：空闲超时发 upstream_timeout 错误帧（status 504）并取消上游 reader", async () => {
   let cancelled = false
   const enc = new TextEncoder()

@@ -219,7 +219,9 @@ export function createSseStream(body, {
       sawData = true
       if (transformed.slice(5).trim() === "[DONE]") sawDone = true
     }
-    if (ending.length > 0) lastEnding = ending
+    // 无换行的最后一行（ending === ""）也要记下来：否则补 [DONE] 时会直接粘在
+    // 上一行 JSON 后面（`...data: [DONE]`），消费方解析不到这条 [DONE]。
+    lastEnding = ending
     controller.enqueue(encoder.encode(transformed + ending))
   }
 

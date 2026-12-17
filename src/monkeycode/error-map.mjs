@@ -154,7 +154,8 @@ export function classifyUpstreamError(status, text, headers) {
         status: 403,
         code: "session_expired",
         message: withText("网关凭据或签名被拒（403", raw, "）——请重新登录"),
-        headers: keep(),
+        // code 是 session_expired：让宿主把账号标成登录失效（与 401 分支同语义）。
+        headers: { ...keep(), "X-Magpie-Sign-In": "expired" },
       }
     }
     if (MODEL_LEVEL.test(raw)) {
@@ -178,14 +179,15 @@ export function classifyUpstreamError(status, text, headers) {
         status: 403,
         code: "upstream_error",
         message: withText("上游风控拦截（403", raw, "）——不是登录失效，请稍后再试，避免并发重试"),
-        headers: keep(),
+        // 非登录问题的 403 明确告诉宿主别摘账号（与 402 同一做法）。
+        headers: { ...keep(), "X-Magpie-Sign-In": "kept" },
       }
     }
     return {
       status: 403,
       code: "upstream_error",
       message: withText("上游拒绝（403", raw, "）——请检查请求或稍后再试"),
-      headers: keep(),
+      headers: { ...keep(), "X-Magpie-Sign-In": "kept" },
     }
   }
   if (status === 404) {

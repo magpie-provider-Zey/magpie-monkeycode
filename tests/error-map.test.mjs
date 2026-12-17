@@ -63,6 +63,23 @@ test("classifyUpstreamError：402 额度带 kept；403 拆签名/风控/内容/�
   assert.match(risk.message, /风控/)
 })
 
+test("classifyUpstreamError：403 凭据拒绝标记 expired；风控与普通拒绝标记 kept", () => {
+  const signature = classifyUpstreamError(403, '{"error":"invalid ohmyagent request"}')
+  assert.equal(signature.status, 403)
+  assert.equal(signature.code, "session_expired")
+  assert.equal(signature.headers["X-Magpie-Sign-In"], "expired", "凭据失效必须让宿主标记账号")
+
+  const risk = classifyUpstreamError(403, "触发风控拦截")
+  assert.equal(risk.status, 403)
+  assert.equal(risk.code, "upstream_error")
+  assert.equal(risk.headers["X-Magpie-Sign-In"], "kept", "风控不是登录失效，不能摘账号")
+
+  const other = classifyUpstreamError(403, "some other refusal")
+  assert.equal(other.status, 403)
+  assert.equal(other.code, "upstream_error")
+  assert.equal(other.headers["X-Magpie-Sign-In"], "kept", "未确认是登录失效的 403 不能摘账号")
+})
+
 test("classifyUpstreamError：404 / 429（保留 Retry-After）/ 5xx / 400 / 409 / 501", () => {
   const missing = classifyUpstreamError(404, "not found")
   assert.equal(missing.status, 404)

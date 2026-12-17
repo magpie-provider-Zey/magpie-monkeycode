@@ -34,7 +34,7 @@
 - **网关请求签名**：MonkeyCode 的网关要求每个请求带 `X-OhMyAgent-Signature`；插件把模型 id 换回平台原值、补 system / instructions 之后，按最终请求体重算签名。
 - 推理报文按 Anthropic Messages API（`/v1/messages`）；平台目录里的模型全量上架，含 OpenAI Responses / Chat Completions 协议。
 - **响应回声与 SSE 规范化**：2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId、旧公开 id 别名、已知假标签）归一为目录公开模型 id（即使 magpie 传进来的 `body.model` 是 apiId，如 `monkeycode-basic/deepseek-flash` → `deepseek-v4.1-flash-1214`）；未知值一律透传，真正换模型仍会暴露；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 自动补齐、Anthropic 通道不误补；`reasoning_content` 与 `reasoning` 双写。
-- **错误分类与请求韧性**：401 带 `X-Magpie-Sign-In: expired`，402 额度（`kept`），403 区分签名 / 风控 / 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次，`Retry-After` 超过上限不空等；响应头超时 60 秒、SSE 空闲超时 300 秒（没有整条流的 300 秒硬墙钟），错误文本统一脱敏。
+- **错误分类与请求韧性**：401 带 `X-Magpie-Sign-In: expired`，402 额度（`kept`），403 区分签名（`expired`）/ 风控与普通拒绝（`kept`）/ 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次，`Retry-After` 超过上限不空等；响应头超时 60 秒、SSE 空闲超时 300 秒（没有整条流的 300 秒硬墙钟），错误文本统一脱敏。
 - **多账号按序兜底**：勾几个账号就排几个号，前一个额度用完自动换下一个。
 - 模型目录跟随平台上下架；接口抖动时退回上次快照，不会把列表清空。
 
@@ -139,6 +139,7 @@
 ## 额度与签到
 
 - **额度与积分如实显示**：每日额度（计费 token）、订阅档位（Basic / Pro / Ultra）、积分余额各一条读数；查不到的显示未知，不编造。
+- **账号卡片显示 401 ≠ 推理失效**：额度 / 积分 / 签到走网页会话 Cookie，401 表示该 Cookie 已过期或被上游注销（平台 `/api/v1/users/*` 返回 `401 未授权`）；推理走独立网关 Key，通常仍可用。重新登录该站点刷新网页会话即可恢复额度 / 签到；不要因此删除或重填推理 Key。插件不会把这种网页会话 401 当成推理账号失效，也不会在签到预检失败后继续算 PoW。
 - **「基础用户没有日额度」如实说**：平台自 2026-11-11 起取消基础用户的每日赠送额度（[官方公告](https://monkeycode.docs.baizhi.cloud/node/01a012e5-d949-76db-96d0-b9cf63283026)），这类账号的「每日额度」显示「平台未发放」，计费全部走积分；专业版 / 期间版仍有额度，照常给占比。
 - **每日签到（默认关闭）**：三个供应商都有，但默认关闭——关闭时宿主调用 `checkin` 直接返回 `{ outcome: "inactive" }`，不发任何请求。需要时在插件选项开启 `auto_checkin`（或设环境变量）。
   - MonkeyCode 两站：解开厂商的 PoW 验证题后完成；同账号并发只跑一条链（single-flight）。今天签过就不发写请求。

@@ -131,7 +131,9 @@ export async function fetchWallet(cookie, site, { fetchImpl = fetch, timeoutMs =
     `${site.platformBaseUrl}/api/v1/users/wallet`,
     { method: "GET", fetchImpl, timeoutMs },
   )
-  if (!response.ok) return { ok: false, error: response.error }
+  // status 透出给调用方：401/403 是网页会话失效，与网络/报文错误分开处置
+  // （签到预检直接停下，不再浪费 PoW 与写请求；额度卡片给可行动的提示）。
+  if (!response.ok) return { ok: false, error: response.error, status: response.status }
   const unwrapped = unwrapEnvelope(response.data)
   if (!unwrapped.ok) return { ok: false, error: unwrapped.error }
   const raw = unwrapped.value
@@ -523,6 +525,14 @@ export async function claimCheckin(credential, site, options = {}) {
       }
     }
     const walletBefore = await fetchWallet(cookie, site, { fetchImpl, timeoutMs })
+    // 网页会话已失效：签到链没有任何一步能成功（challenge 之后的写请求也会 401）。
+    // 先停下，避免白算 PoW、白打 redeem / checkin；推理凭据不受影响。
+    if (!walletBefore.ok && (walletBefore.status === 401 || walletBefore.status === 403)) {
+      return {
+        kind: "failed",
+        message: `签到失败：网页登录态已失效（HTTP ${walletBefore.status}）—— 请重新登录刷新网页会话（推理仍可用）`,
+      }
+    }
 
     const challengeResult = await platformRequest(
       cookie,
