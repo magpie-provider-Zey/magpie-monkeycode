@@ -43,20 +43,20 @@
 **DeepSeek / GLM / Kimi / Qwen / MiniMax** —— 登录后跟随平台目录上下架；目录还没拉到时用内置快照兜底。
 
 - **名字只说模型**：0.2.52 起模型名不再带 `· 每日额度` / `· 积分` 这类后缀，显示的是 `DeepSeek V4.1 Flash 1214` 这样的纯模型名；贵不贵看 magpie 的倍率徽章（倍率 = 平台每百万 token 积分单价 ÷ 200，200 为 `1.0×` 基准档）。
-- **2026-12-17 指纹对齐**：模型实验室 12-17 统一指纹判定 MonkeyCode 国内站 / 国际站的 `deepseek-flash` 均为 **1214**，显示名覆盖同步为 `DeepSeek V4.1 Flash 1214`；模型 id 不变。
+- **2026-12-17 指纹对齐**：模型实验室 12-17 统一指纹判定 MonkeyCode 国内站 / 国际站的 `deepseek-flash` 均为 **1214**，显示名覆盖同步为 `DeepSeek V4.1 Flash 1214`；公开模型 id 同步改为 `deepseek-v4.1-flash-1214`（上游 `apiId` 仍为 `monkeycode-basic/deepseek-flash`），旧 id `deepseek-flash` 保留为请求别名。
 - **档位前缀不进名字，但决定权限**：平台把同一模型按 `monkeycode-basic/…`、`monkeycode-pro/…`、`monkeycode-ultra/…` 各列一条。超出账号档位的条目不进列表；要看全量设 `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1`，那些条目名字后标「需 Pro 档」。
 - **额度用完后继续扣积分**：有日额度时（专业版 / 期间版），额度用完仍是这条模型继续扣积分，不跳模型；账号级开关「额度耗尽后消耗积分」默认开启（可在网页控制台关闭）。基础用户一律按积分计费。
 - **每日额度与积分是同一账号的两条读数**，不是三个独立额度池：三档的差别是能调哪些模型。
 - **积分孪生默认隐藏**：同一模型既有档位条目又有积分条目时，只留档位那条（额度用完自动转积分，能力是超集）。怀疑两档权重不同时设 `MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1`。
 - **上下文窗口只声明有实测证据的**：只有实测过 1M 的 deepseek flash 系列报 1,048,576；其余照平台 `context_limit`，平台没给时查 magpie 模型库，查不到报 0，不编造。
 - **能力字段读平台值**：`thinking_enabled` → `capabilities.reasoning`；`toolcall` 默认 true；平台没下发思考档位时 `variants` 保持空。
-- **无缓存兜底快照只有两条**（`deepseek-flash` / `deepseek-v4-flash`，带平台 apiId）；`glm-5` 与 `deepseek-v4-pro` 在 12-15 审计判 absent 已移出。
+- **无缓存兜底快照只有两条**（`deepseek-v4.1-flash-1214` / `deepseek-v4-flash`，带平台 apiId；旧 id `deepseek-flash` 仅作请求别名）；`glm-5` 与 `deepseek-v4-pro` 在 12-15 审计判 absent 已移出。
 
 ### 代表条目
 
 | 供应商 | 模型 id | 显示名 | 上游 apiId | 上下文 |
 |---|---|---|---|---|
-| `monkeycode` / `monkeycodeintl` | `deepseek-flash` | DeepSeek V4.1 Flash 1214 | `monkeycode-basic/deepseek-flash`（兜底） | 1,048,576 |
+| `monkeycode` / `monkeycodeintl` | `deepseek-v4.1-flash-1214` | DeepSeek V4.1 Flash 1214 | `monkeycode-basic/deepseek-flash`（兜底） | 1,048,576 |
 | `monkeycode` / `monkeycodeintl` | `deepseek-v4-flash` | DeepSeek-V4-Flash | `monkeycode-basic/deepseek-v4-flash`（兜底） | 1,048,576 |
 | `baizhi` | `deepseek-v4-pro` / `deepseek-v4-flash` / `deepseek-flash` / `deepseek-v4-flash-vision-exp` | 本地已知表名 | 同名 | 1,048,576 |
 
