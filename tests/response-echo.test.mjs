@@ -516,3 +516,17 @@ test("loader 2xx：上游返回真正不同的模型时，两个 provider 流式
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("rewriteModelValue：上游 model 带回空白 / 大小写差异时也命中已知回声", () => {
+  const map = buildEchoMap({
+    requestedModel: "deepseek-flash",
+    sentModel: "monkeycode-basic/deepseek-flash",
+    catalogModels: CATALOG,
+  })
+  const spaced = rewriteJsonText(JSON.stringify({ model: " monkeycode-basic/deepseek-flash " }), map)
+  assert.equal(JSON.parse(spaced).model, "deepseek-flash", "trim 后命中")
+  const upper = rewriteJsonText(JSON.stringify({ model: "MONKEYCODE-BASIC/DEEPSEEK-FLASH" }), map)
+  assert.equal(JSON.parse(upper).model, "deepseek-flash", "大小写差异也命中")
+  const line = 'data: {"model":" MonkeyCode-Basic/DeepSeek-Flash "}'
+  assert.equal(JSON.parse(rewriteSseDataLine(line, map).slice(6)).model, "deepseek-flash", "SSE 同样命中")
+})

@@ -38,9 +38,16 @@ import { fetchWithHeaderTimeout, fetchWithRetry, limitsFromEnv } from "../monkey
 import {
   claimDailyCredit, exchangeSessionForKey, fetchInviteCode, fetchProfile, fetchUsage, fetchWallet,
 } from "./credits.mjs"
-import { ANTHROPIC_VERSION, BAIZHI, BAIZHI_MAX_OUTPUT_TOKENS, knownBaizhiModel } from "./site.mjs"
+import { ANTHROPIC_VERSION, BAIZHI, baizhiDisplayName, baizhiPublicId, knownBaizhiModel } from "./site.mjs"
+import { isRemoteCatalogStale, readRemoteCatalog, refreshRemoteCatalog } from "./catalog.mjs"
+import { modelTagFor, normalizeContext } from "../model-limits.mjs"
 
 const SDK = "@ai-sdk/anthropic"
+
+/** 静态表模型的上游原始 id（`apiId` 省略时同公开 id）。 */
+function upstreamIdOf(model) {
+  return String(model?.apiId ?? model?.id ?? "").trim()
+}
 
 // ── 浏览器登录里那格**可选**输入：邀请码 ──────────────────────────────
 //
@@ -77,9 +84,7 @@ const MC_INVITE_MESSAGE = "MonkeyCode 邀请码（可选 · 只在首次开通�
  * 列出它」（2026-11-04 真机就是这个现象）。上游真实 id 交给 `apiId`。
  */
 function safeModelId(raw) {
-  const id = String(raw ?? "").trim()
-  if (id.length === 0) return ""
-  return id.replace(/[/\\]/g, "-")
+  return baizhiPublicId(raw)
 }
 
 /** 把一条模型编译成 magpie 的形状；能力只从本地已知表补，未知就不写。 */
@@ -87,18 +92,29 @@ function modelEntry(site, rawId, name) {
   const apiId = String(rawId ?? "").trim()
   const id = safeModelId(apiId)
   const known = knownBaizhiModel(apiId)
-  const context = known?.context
+  // 显示名必须包含公开 id 字母数字、不露 raw id / 带斜杠 id。
+  // 本地已知表的显示名是版本对齐后的权威名字，优先于远端的原始 id / 旧名。
+  const displayName = baizhiDisplayName(apiId, known?.name ?? name, known?.name)
+  // 上下文统一归一：>=1,000,000 → 1,000,000（前端才显示 1M），<1M 保留真实值并给 K tag。
+  const context = normalizeContext(known?.context)
+  const output = Number(known?.output) > 0 && Number.isFinite(Number(known.output)) ? Number(known.output) : 0
   const image = known?.image === true
+  const tag = modelTagFor(context, known?.tag)
+  // 只在拿到真实值时才写 limit.context / limit.output（不猜 100,000 之类的默认值）。
+  const limit = {
+    ...(context > 0 ? { context } : {}),
+    ...(output > 0 ? { output } : {}),
+  }
   return {
     id,
     // 上游 id 与 magpie 的 id 不同时用 apiId 带上（发请求时用它）。
     ...(apiId === id ? {} : { apiId }),
-    name: name ?? known?.name ?? id,
+    name: displayName,
     api: { id: apiId, url: site.baseUrl, npm: SDK },
     status: "active",
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    // context 为 0 = 厂商没有下发窗口，不编造（agent 据此决定何时压缩）。
-    limit: { context: context ?? 0, output: BAIZHI_MAX_OUTPUT_TOKENS },
+    ...(Object.keys(limit).length > 0 ? { limit } : {}),
+    ...(tag.length > 0 ? { tag } : {}),
     modalities: { input: image ? ["text", "image"] : ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
@@ -119,8 +135,60 @@ function modelEntry(site, rawId, name) {
 /** 静态目录（未登录 / 远端失败时的兜底）。 */
 function staticModels(site) {
   const out = {}
-  for (const model of site.models) out[model.id] = modelEntry(site, model.id, model.name)
+  for (const model of site.models) {
+    const entry = modelEntry(site, upstreamIdOf(model), model.name)
+    if (entry.id.length > 0) out[entry.id] = entry
+  }
   return out
+}
+
+const NON_CHAT_MODEL = /embed|rerank|tts|whisper/i
+
+/**
+ * 当前账号的可用模型清单：远端缓存（按 API Key）优先，静态表兜底。
+ *
+ * 远端目录才是「这个 Key 真实可用」的集合；缓存缺失 / 失败 / 空时回退静态 15 条。
+ * 远端有内容但一条都不在静态表里 ⇒ 以远端为准（不丢新模型）。
+ * 返回的 `id` 是公开模型 id，`apiId` 是上游请求体里的原始 id。
+ *
+ * @returns {{ id: string, apiId: string, name: string }[]}
+ */
+function resolveBaizhiModels(site, apiKey) {
+  const known = (site.models ?? []).map((model) => ({
+    id: model.id,
+    apiId: upstreamIdOf(model),
+    name: model.name,
+  }))
+  const remote = readRemoteCatalog(apiKey)
+  if (remote === undefined || remote.length === 0) return known
+  const remoteById = new Map(remote.map((model) => [model.id, model]))
+  const matched = known
+    .filter((model) => remoteById.has(model.apiId) || remoteById.has(model.id))
+    .map((model) => {
+      const remoteModel = remoteById.get(model.apiId) ?? remoteById.get(model.id)
+      return { ...model, name: remoteModel.name || model.name }
+    })
+  const knownIds = new Set(known.flatMap((model) => [model.id, model.apiId]))
+  const extra = remote
+    .filter((model) => !knownIds.has(model.id) && !NON_CHAT_MODEL.test(model.id))
+    .map((model) => ({
+      id: baizhiPublicId(model.id) || model.id,
+      apiId: model.id,
+      name: baizhiDisplayName(model.id, model.name),
+    }))
+  const combined = [...matched, ...extra]
+  return combined.length > 0 ? combined : known
+}
+
+/** 按账号缓存编译成 magpie 的模型表；结果为空时回退静态表。 */
+function catalogModelsFor(site, apiKey) {
+  const out = {}
+  for (const model of resolveBaizhiModels(site, apiKey)) {
+    const entry = modelEntry(site, model.apiId, model.name)
+    if (entry.id.length === 0) continue
+    if (out[entry.id] === undefined) out[entry.id] = entry
+  }
+  return Object.keys(out).length > 0 ? out : staticModels(site)
 }
 
 /** 凭据 → 可用的 token；不可用返回 undefined。 */
@@ -189,6 +257,9 @@ async function readUsage(site, credential, fetchImpl) {
 const CONSOLE_COOKIES = Object.freeze(["sl-session", "baizhi_session"])
 const CONSOLE_DOMAINS = Object.freeze(["baizhi.cloud"])
 
+/** 登录收尾等远端目录写缓存的上限：目录慢/挂住不能把登录按钮一直卡住。 */
+const SIGN_IN_CATALOG_TIMEOUT_MS = 8_000
+
 /**
  * cookie 到手之后的收尾：换 sk- Key + 读资料，拼成 magpie 的登录结果。
  *
@@ -224,6 +295,13 @@ async function finishSignIn(cookie, site, { fetchImpl, provision, signal, invite
     }
   }
   const profile = await fetchProfile(cookie, site, { fetchImpl })
+  // 登录收尾 await 一次远端目录落盘（带超时）：magpie 紧接着会调 provider.models，
+  // 那里只读缓存 —— 不等的话刚登录那一刻可能还读不到，回退静态表。
+  // 失败 / 超时静默降级（refreshRemoteCatalog 自己兜住，返回 false），不阻塞登录。
+  await refreshRemoteCatalog(exchanged.apiKey, site, {
+    fetchImpl,
+    timeoutMs: SIGN_IN_CATALOG_TIMEOUT_MS,
+  }).catch(() => {})
   const result = signInSuccess({
     access: JSON.stringify({
       access_token: exchanged.apiKey,
@@ -594,7 +672,9 @@ export function makeBaizhiPlugin(site = BAIZHI) {
         provider.name ??= site.displayName
         provider.npm ??= SDK
         provider.api ??= site.baseUrl
-        provider.models = { ...staticModels(site), ...(provider.models ?? {}) }
+        // 当前目录是权威整体：宿主旧 provider.models 不得合并回来（陈旧 / 无权限模型不能复活）。
+        // ⚠ config 钩子拿不到账号 Key：读不到按 Key 隔离的远端目录缓存，只能列静态表。
+        provider.models = catalogModelsFor(site)
       },
 
       // ── ⑧ 每请求加头 ───────────────────────────────────────────────
@@ -608,19 +688,22 @@ export function makeBaizhiPlugin(site = BAIZHI) {
       provider: {
         id: site.id,
         /**
-         * 模型目录：**纯静态、不发网络**。
+         * 模型目录：**只读缓存、不发网络**（有凭据按 Key 缓存过滤；无 Key / 无缓存回退静态表）。
          *
          * ⚠ 这里刻意不调远端目录（2026-11-04 真机事故）：magpie 在**登录刚完成**
          * 的那一刻就会调用这个钩子，而它对这次调用有时间上限。只要这里做一次网络
          * 请求，就多一个「远端慢/挂住 → 插件被判定列不出模型 → 卡片报『已登录，但
          * magpie 无法列出它』」的失败面。守护对象的正确性优先于目录新鲜度。
          *
-         * `src/baizhi/credits.mjs` 的 `fetchRemoteModels` 留着：将来若要做「后台刷新
-         * 缓存、下次启动用缓存」，它仍然可用 —— 但**不能**放进这条同步路径。
+         * 远端目录改由登录收尾（await，最多 8 秒）和 loader 在缓存过期时后台刷新写入；
+         * `config` 钩子没有 Key，读不到按 Key 隔离的缓存，只能列静态表。
          */
-        async models(provider) {
-          const base = provider ?? {}
-          return { ...staticModels(site), ...(base.models ?? {}) }
+        async models(provider, { auth } = {}) {
+          // 只读缓存，绝不发网络（登录刚完成那一刻钩子有时限）。
+          // 有凭据时按该 Key 的远端目录缓存过滤；没有缓存 / 失败 / 空 ⇒ 回退静态表。
+          // 宿主旧 provider.models 一律不合并（不得复活陈旧 / 无权限模型）。
+          const credential = credentialOf(auth)
+          return catalogModelsFor(site, credential?.access_token)
         },
       },
 
@@ -864,25 +947,86 @@ export function makeBaizhiPlugin(site = BAIZHI) {
               // ⚠ 用 clone() 读文本，绝不能直接消费原 body 流。
               if (body === undefined && request) body = await request.clone().text()
 
-              // 只读一份文本用于响应回声识别，不改写请求体。
+              // 读一份文本：出站 model 反查（公开 id → 上游 apiId）+ 响应回显识别。
               let text
               if (typeof body === "string") text = body
               else if (body instanceof ArrayBuffer) text = new TextDecoder().decode(new Uint8Array(body))
               else if (ArrayBuffer.isView(body)) text = new TextDecoder().decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength))
+
+              const apiKey = credential.access_token
+              // 远端目录缓存缺失 / 过期 ⇒ 后台拉一次（不 await，失败静默回退静态表）。
+              if (isRemoteCatalogStale(apiKey)) {
+                void refreshRemoteCatalog(apiKey, site).catch(() => {})
+              }
+              const models = resolveBaizhiModels(site, apiKey)
+              // 请求键（新公开 id / 旧公开 id 别名 / apiId）→ 上游 apiId（出站）
+              // 与 → 规范公开 id（回显 / usage 的 served）。
+              const byPublicId = new Map()
+              const canonicalByKey = new Map()
+              const remember = (alias, apiId, publicId) => {
+                const key = typeof alias === "string" ? alias.trim() : ""
+                if (key.length === 0) return
+                if (!byPublicId.has(key)) byPublicId.set(key, apiId)
+                if (!canonicalByKey.has(key)) canonicalByKey.set(key, publicId)
+              }
+              for (const model of models) {
+                const apiId = String(model.apiId ?? "").trim()
+                const publicId = safeModelId(apiId) || safeModelId(model.id) || model.id
+                if (apiId.length === 0 || publicId.length === 0) continue
+                remember(publicId, apiId, publicId)
+                remember(model.id, apiId, publicId)
+                remember(apiId, apiId, publicId)
+                const known = knownBaizhiModel(apiId) ?? knownBaizhiModel(publicId)
+                for (const alias of known?.aliases ?? []) remember(alias, apiId, publicId)
+              }
+
               let requestedModel = ""
+              let sentModel = ""
               let wantsStream = false
               if (text !== undefined) {
                 try {
                   const parsed = JSON.parse(text)
-                  requestedModel = typeof parsed.model === "string" ? parsed.model : ""
+                  const key = typeof parsed.model === "string" ? parsed.model : ""
                   wantsStream = parsed.stream === true
-                } catch {}
+                  const mapped = byPublicId.get(key)
+                  sentModel = mapped !== undefined && mapped.length > 0 ? mapped : key
+                  requestedModel = canonicalByKey.get(key) ?? canonicalByKey.get(sentModel) ?? key
+                  if (sentModel !== key) {
+                    parsed.model = sentModel
+                    text = JSON.stringify(parsed)
+                    body = text
+                  }
+                } catch {
+                  sentModel = String(requestedModel ?? "")
+                }
               }
-              const known = requestedModel.length > 0
-                ? (knownBaizhiModel(requestedModel)
-                  ?? (site.models ?? []).find((model) => safeModelId(model.id) === requestedModel))
-                : undefined
-              const extraEchoValues = known && known.id !== requestedModel ? [known.id] : []
+
+              const catalogModels = models.map((model) => {
+                const apiId = String(model.apiId ?? "").trim()
+                return {
+                  id: safeModelId(apiId) || safeModelId(model.id) || model.id,
+                  apiId,
+                  name: model.apiId,
+                }
+              })
+              const extraEchoValues = []
+              // 非 string / ArrayBuffer 请求体（Blob / ReadableStream 等）的 text 是 undefined，
+              // sentModel 必须按空串处理，别拿 undefined 做字符串操作。
+              const sentForEcho = String(sentModel ?? "")
+              const requestedForEcho = String(requestedModel ?? "")
+              const echoSeen = new Set()
+              const addKnownEchoAliases = (value) => {
+                const known = knownBaizhiModel(value)
+                if (known === undefined) return
+                for (const alias of known.echoAliases ?? []) {
+                  if (typeof alias !== "string" || alias.length === 0) continue
+                  if (alias === requestedForEcho || alias === sentForEcho || echoSeen.has(alias)) continue
+                  echoSeen.add(alias)
+                  extraEchoValues.push(alias)
+                }
+              }
+              addKnownEchoAliases(requestedForEcho)
+              addKnownEchoAliases(sentForEcho)
 
               const limits = limitsFromEnv()
               const outerSignal = init?.signal ?? request?.signal ?? undefined
@@ -908,9 +1052,13 @@ export function makeBaizhiPlugin(site = BAIZHI) {
               if (!response.ok) return await mapUpstreamResponse(response)
               return await rewriteResponseBody(response, {
                 requestedModel,
-                sentModel: requestedModel,
-                catalogModels: [],
+                sentModel,
+                catalogModels,
                 extraEchoValues,
+                // 百智云没有 MonkeyCode 的旧公开 id 映射 / 假标签表；按需映射由上面的
+                // catalogModels 与 echoAliases 显式给，避免把另一个 DeepSeek 模型误当回声。
+                legacyIdsFn: () => [],
+                fakeServedLabels: {},
                 needsDone: false,
                 wantsStream,
                 idleTimeoutMs: limits.idleTimeoutMs,

@@ -169,7 +169,8 @@ test("configModels：平台没给 context_limit 的条目不许报成 1M（Respo
     const config = { provider: {} }
     await plugin.config(config)
     const listed = config.provider.monkeycodeintl.models["qwen3-8-flash"]
-    assert.notEqual(listed.limit.context, 1_048_576, "没有实测证据就不许报 1M（报大了上游回 400 ⇒ magpie 判模型不可用）")
-    assert.equal(listed.limit.context, 0, "0 = 让 magpie 自己去查模型库（HOOKS 十一之三）")
+    assert.notEqual(listed.limit?.context, 1_000_000, "没有实测证据就不许报 1M（报大了上游回 400 ⇒ magpie 判模型不可用）")
+    assert.equal(listed.limit?.context, undefined, "未知窗口不写 limit.context（不猜 0 也不猜 1M）")
+    assert.equal(listed.tag, undefined, "未知窗口不写上下文 tag")
   })
 })

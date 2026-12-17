@@ -21,10 +21,11 @@ import { MONKEYCODE_ICON } from "./monkeycode-icon.mjs"
 // - 请求体里的 `model` 必须是平台原值（apiId），裸名 / slug / UUID 都会 403。
 // - 显示名只说模型是什么；计费方式由 magpie 的倍率徽章表达，不再往名字里写后缀。
 //
-// contextWindow：只有实测过 1M 的 deepseek flash 系列声明 1,048,576
-// （服务端 400 原文 "maximum context length is 1048576 tokens"）；其余模型照平台值或
+// contextWindow：只有实测过 1M 的 deepseek flash 系列声明 1,000,000
+// （服务端 400 原文是 1048576 tokens，但 magpie 前端 ctxShort(1e6) 才显示 `1M`，
+// 1,048,576 会渲染成 `1.0M` —— 统一写成 1,000,000）；其余模型照平台值或
 // 模型库查表，不编造（窗口会被 agent 拿去算压缩阈值）。
-const DEEPSEEK_CONTEXT = 1_048_576
+const DEEPSEEK_CONTEXT = 1_000_000
 
 /**
  * [magpie 的 id, 显示名, 上下文窗口（undefined = 不声明）, 上游 id（平台原值）]
@@ -50,7 +51,8 @@ const MODELS = [
   ["deepseek-v4-flash", "DeepSeek-V4-Flash", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-v4-flash"],
 ]
 
-/** 单次输出上限（Anthropic max_tokens 的默认值，上游实测可到 100000）。 */
+/** 单次输出上限（Anthropic max_tokens 的默认值，上游实测可到 100000）。
+ *  仅作请求侧默认值；模型目录的 limit.output 只在拿到上游真实值时才写，不用它兜底。 */
 export const DEFAULT_MAX_TOKENS = 64_000
 
 export const SITES = Object.freeze({

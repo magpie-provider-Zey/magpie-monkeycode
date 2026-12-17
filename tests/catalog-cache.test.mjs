@@ -35,7 +35,7 @@ test("sites 兜底快照：只留实测可用条目、带 apiId、上下文统�
   assert.equal(models[0][3], "monkeycode-basic/deepseek-flash", "旧 id 对应的上游 apiId 保持平台原值")
   for (const [id, name, context, apiId] of models) {
     assert.ok(typeof apiId === "string" && apiId.startsWith("monkeycode-basic/"), `${id} 必须带平台原值 apiId`)
-    assert.equal(context, 1_048_576)
+    assert.equal(context, 1_000_000)
     assert.equal(/每日额度|积分/.test(name), false)
     const alnum = (text) => text.replace(/[^A-Za-z0-9]/g, "").toLowerCase()
     assert.ok(alnum(name).includes(alnum(id)), `${id} 的显示名 ${name} 必须包含 id 字母数字串`)

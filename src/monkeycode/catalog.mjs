@@ -31,12 +31,16 @@ import { join } from "node:path"
 import { UA } from "../platform-http.mjs"
 // 非实测 1M 的模型（minimax / kimi / hy3 / glm / qwen 等）查 magpie 模型库的窗口。
 import { contextOf as lookupModelContext } from "../model-context.mjs"
+import { normalizeContext } from "../model-limits.mjs"
 
 /**
  * 已知的真实窗口下限：实测 500K token 的请求照样 200，DeepSeek v4 系列是 1M。
  * 平台标的 200K 只是配置值，照它报会让 agent 提前丢上下文。
+ *
+ * 统一写成 1,000,000（不是 1,048,576）：magpie 前端 ctxShort(1e6) 才显示 `1M`，
+ * 1,048,576 会渲染成 `1.0M`。
  */
-export const KNOWN_CONTEXT = 1_048_576
+export const KNOWN_CONTEXT = 1_000_000
 
 /**
  * 实测过 1M 窗口的模型（去掉档位前缀后的 base 名）。
@@ -189,8 +193,8 @@ function slugOf(raw) {
  * 值是干净的新公开 slug。新 id 与显示名一一对应，避免 magpie 前端因「显示名不含
  * id 字母数字」把原始 id 小字露出来；上游真实 id 仍在 apiId 里，旧 id 只作请求别名。
  *
- * ⚠ 只影响 MonkeyCode 两站；百智云自己的 `deepseek-flash` 在 src/baizhi/ 下，
- * 不读这张表，也不改名。
+ * ⚠ 只影响 MonkeyCode 两站；百智云自己的 `deepseek-flash` 映射在 `src/baizhi/site.mjs`
+ * （2026-12-18 对齐为公开 id `deepseek-v4.1-flash-1017`），不读这张表。
  */
 export const PUBLIC_ID_OVERRIDES = Object.freeze({
   "deepseek-flash": "deepseek-v4.1-flash-1214",
@@ -368,14 +372,15 @@ export function entryOf(raw, { contextLookup = lookupModelContext } = {}) {
   const floorEnv = Number(process.env.MAGPIE_MONKEYCODE_CONTEXT_FLOOR ?? "")
   const known = Number.isFinite(floorEnv) && floorEnv > 0 ? Math.max(floorEnv, KNOWN_CONTEXT) : KNOWN_CONTEXT
   const measuredOneMillion = protocol === "anthropic" && ONE_MILLION_BASE.test(baseOf(upstream))
-  let context = platformContext
+  let context = normalizeContext(platformContext)
   if (measuredOneMillion) {
-    context = Math.max(platformContext, known)
+    context = normalizeContext(Math.max(platformContext, known))
   } else if (protocol === "anthropic" && platformContext <= 0) {
     const looked = contextLookup(baseOf(upstream))
-    context = Number.isFinite(Number(looked)) && Number(looked) > 0 ? Number(looked) : 0
+    context = normalizeContext(looked)
   }
-  const output = Number.isFinite(Number(raw.output_limit)) ? Number(raw.output_limit) : 0
+  const rawOutput = Number(raw.output_limit)
+  const output = Number.isFinite(rawOutput) && rawOutput > 0 ? rawOutput : 0
   // 平台样本带 `thinking_enabled: true`（见文件顶部 2026-11-04 实测报文）。
   // 没有该字段时按 false（不编造思考能力）；`toolcall` 默认 true：2026-12-09 实测
   // 两站全部可调模型都通过带 tools 的请求并返回 tool_use，只有平台明确说 false 才关。
@@ -399,7 +404,14 @@ export function entryOf(raw, { contextLookup = lookupModelContext } = {}) {
     context,
     output,
     image: raw.support_image === true,
-    free: raw.is_free === true,
+    // ⚠ `is_free` 没有一手出处（官方前端从不读它，见 docs/monkeycode-model-billing.md），
+    // 不据未证实字段标免费 —— 误标 free 会被 magpie 的 Free first 优先派到收费模型上。
+    free: false,
+    // 平台下发的权限档位（样本：`access_level: "pro"`）。档位未知时用它保守过滤。
+    accessLevel: (() => {
+      const rawLevel = raw.access_level ?? raw.accessLevel
+      return typeof rawLevel === "string" ? rawLevel.trim().toLowerCase() : ""
+    })(),
     // 平台标了 is_hidden 的条目 2026-12-09 实测**照样能调**
     // （`monkeycode-basic/deepseek-v4-flash` 流式/非流式都 200），
     // 所以不能当垃圾丢掉 —— 只记下来，由展示层决定要不要标「未上架」。
@@ -797,7 +809,7 @@ export function hideCreditTwins(models) {
 }
 
 /** 档位的展示名（给「需 Pro 档」这类提示用）。 */
-const TIER_LABELS = Object.freeze({ basic: "Basic", pro: "Pro", ultra: "Ultra" })
+export const TIER_LABELS = Object.freeze({ basic: "Basic", pro: "Pro", ultra: "Ultra" })
 
 /** `tierOf` 的展示名；无前缀返回空串。 */
 export function tierLabelOf(apiId) {
@@ -809,11 +821,45 @@ export function tierLabelOf(apiId) {
  * 这个条目超出账号档位了吗（超出 = 选了必 403）。
  *
  * 任何一方档位未知都返回 false —— 不做无根据的标记，宁可漏标也不误标。
+ * 需要「档位未知时保守过滤」的场景请用 `tierBlockedModel()`。
  */
 export function tierBlocked(apiId, accountTier) {
   const need = TIER_ORDER[tierOf(apiId)]
   const have = TIER_ORDER[accountTier]
   if (need === undefined || have === undefined) return false
+  return need > have
+}
+
+const ACCESS_LEVEL_TIERS = new Set(["basic", "pro", "ultra"])
+
+/**
+ * 条目的权限档位：先看 apiId 的档位前缀，再看平台下发的 `accessLevel`。
+ * 平台把 `flagship` 当旗舰档的别名（官方前端认），这里映射到 `ultra`。
+ * 两边都没有 ⇒ undefined（所有账号都能用：无前缀 / 直接扣积分）。
+ */
+export function requiredTierOf(model) {
+  const fromApi = tierOf(model?.apiId)
+  if (fromApi !== undefined) return fromApi
+  const rawLevel = model?.accessLevel ?? model?.access_level
+  const raw = typeof rawLevel === "string" ? rawLevel.trim().toLowerCase() : ""
+  if (raw === "flagship") return "ultra"
+  return ACCESS_LEVEL_TIERS.has(raw) ? raw : undefined
+}
+
+/**
+ * 按账号档位判断一条模型是否会被 403（支持 `accessLevel`，且**档位未知时保守**）。
+ *
+ * - 账号档位已知：需要的档位高于账号档位 ⇒ 拦掉；
+ * - 账号档位未知：只放行不需要档位或 basic 的条目，pro / ultra 一律拦掉（必 403）；
+ * - 条目没有任何档位信息 ⇒ 放行。
+ *
+ * 调用方必须保留「过滤结果为空时回退原目录」的非空保证。
+ */
+export function tierBlockedModel(model, accountTier) {
+  const need = TIER_ORDER[requiredTierOf(model)]
+  if (need === undefined) return false
+  const have = TIER_ORDER[accountTier]
+  if (have === undefined) return need > TIER_ORDER.basic
   return need > have
 }
 
@@ -902,16 +948,35 @@ function flightKey(site, account) {
 
 async function refreshOnce(cookie, site, options = {}) {
   const account = options.account ?? accountKeyOf({ credential: options.credential, cookie })
-  const tier = options.tier ?? readCatalog(site.id, { account })?.tier
+  const previous = readCatalog(site.id, { account })
+  const tier = options.tier ?? previous?.tier
   const snapshot = await catalogSnapshot(cookie, site, { ...options, tier })
   if (!snapshot.ok) return { ok: false, error: snapshot.error }
+  // 保留上一轮的探测结论：先写「未探测」快照再后台探测时，旧 verdict 不能丢 ——
+  // 否则刚刷新 / 刚登录的窗口里已被判 absent 的模型会重新冒出来（探测关掉时更是永久丢失）。
+  const verdicts = new Map()
+  for (const model of previous?.models ?? []) {
+    if (typeof model?.verdict !== "string") continue
+    if (typeof model.apiId === "string" && model.apiId.length > 0 && !verdicts.has(`api:${model.apiId}`)) {
+      verdicts.set(`api:${model.apiId}`, model.verdict)
+    }
+    if (typeof model.id === "string" && model.id.length > 0 && !verdicts.has(`id:${model.id}`)) {
+      verdicts.set(`id:${model.id}`, model.verdict)
+    }
+  }
+  const models = snapshot.models.map((model) => {
+    if (typeof model.verdict === "string") return model
+    const carried = (typeof model.apiId === "string" ? verdicts.get(`api:${model.apiId}`) : undefined)
+      ?? (typeof model.id === "string" ? verdicts.get(`id:${model.id}`) : undefined)
+    return carried === undefined ? model : { ...model, verdict: carried }
+  })
   const stamp = Date.now()
-  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp, account })) {
+  if (!writeCatalog(site.id, models, { tier, fetchedAt: stamp, account })) {
     return { ok: false, error: "目录缓存写不进去" }
   }
   const probing = options.probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
   if (probing && options.credential !== undefined) {
-    probeInBackground(options.credential, site, snapshot.models, {
+    probeInBackground(options.credential, site, models, {
       fetchImpl: options.fetchImpl,
       timeoutMs: options.timeoutMs,
       tier,
@@ -919,7 +984,7 @@ async function refreshOnce(cookie, site, options = {}) {
       account,
     })
   }
-  return { ok: true, count: snapshot.models.length }
+  return { ok: true, count: models.length }
 }
 
 /**

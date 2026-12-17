@@ -141,7 +141,7 @@ test("configModels：窗口按协议走 —— anthropic 抬到 1M，Responses �
     const config = { provider: {} }
     await plugin.config(config)
     const models = config.provider.monkeycodeintl.models
-    assert.equal(models["monkeycode-basic-deepseek-flash"].limit.context, 1048576)
+    assert.equal(models["monkeycode-basic-deepseek-flash"].limit.context, 1_000_000)
     assert.equal(models["monkeycode-basic-qwen3-8-flash"].limit.context, 200000, "Responses 没有 1M 证据，不许虚报")
   })
 })

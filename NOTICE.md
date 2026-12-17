@@ -56,6 +56,6 @@
 本仓库是 [magpie-provider-Zey](https://github.com/magpie-provider-Zey) 下的独立私有分支，基线来自
 github:MYCF711/magpie-monkeycode @ b3d6db9（0.2.55）。2026-12-17 第四轮打磨在基线之上改写了以下内容（均为本仓库原创，未复制第三方代码）：
 
-- 公开模型 id 改名对齐显示名（MonkeyCode 两站 `deepseek-flash` → `deepseek-v4.1-flash-1214`；旧 id 作请求别名；上游 apiId / UUID 不变；百智云自己的 `deepseek-flash` 不改名）
+- 公开模型 id 改名对齐显示名（MonkeyCode 两站 `deepseek-flash` → `deepseek-v4.1-flash-1214`；旧 id 作请求别名；上游 apiId / UUID 不变；百智云 DeepSeek 的公开 id / apiId 映射在 `src/baizhi/site.mjs`，2026-12-18 按本机证据对齐为 `deepseek-flash` → 公开 id `deepseek-v4.1-flash-1017`、`deepseek-v4-flash` → `deepseek-v4.1-flash-1214`，旧 id 保留请求别名，上游 apiId 仍为原值；`deepseek-v4-pro` / `deepseek-v4-flash-vision-exp` 无日期证据不改名）
 - 响应回显与 usage 的 served 归一为目录公开 id（即使 magpie 传入的 `body.model` 是 apiId），真正不同的上游模型原样透传
 - 兜底快照与 `scripts/probe-live.mjs` 默认模型同步为新公开 id

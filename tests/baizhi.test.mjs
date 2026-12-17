@@ -17,7 +17,7 @@ process.env.LOCALAPPDATA = `${TEST_HOME}\\AppData\\Local`
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { BAIZHI, BAIZHI_KNOWN_MODELS, knownBaizhiModel } from "../src/baizhi/site.mjs"
+import { BAIZHI, BAIZHI_KNOWN_MODELS, BAIZHI_MAX_CONTEXT, knownBaizhiModel } from "../src/baizhi/site.mjs"
 import { makeBaizhiPlugin, _internal } from "../src/baizhi/runtime.mjs"
 import { parseCredential } from "../src/credential.mjs"
 import { claimDailyCredit } from "../src/baizhi/credits.mjs"
@@ -199,8 +199,16 @@ test("模型目录：provider.models 纯静态、绝不发网络（登录那一�
     const models = await plugin.provider.models({ models: {} }, { auth })
     assert.equal(called, 0, "provider.models 里任何网络请求都会变成「登录后列不出模型」的失败面")
     assert.equal(Object.keys(models).length, BAIZHI_KNOWN_MODELS.length)
-    assert.equal(models["deepseek-v4-pro"].limit.context, 1_048_576, "已知能力从本地表补")
-    assert.equal(models["glm-5"].limit.context, 0, "未知窗口不编")
+    assert.equal(models["deepseek-v4-pro"].limit.context, 1_000_000, "已知能力从本地表补，满 1M 统一写 1,000,000")
+    assert.equal(models["deepseek-v4-pro"].tag, undefined, "满 1M 不写 K tag")
+    assert.equal(models["glm-5"].limit.context, 202_752, "GLM 窗口保留真实值")
+    assert.equal(models["glm-5"].tag, "203K", "不满 1M 写明确 K tag")
+    assert.equal(models["kimi-k2.6"].limit.context, 262_144)
+    assert.equal(models["kimi-k2.6"].tag, "262K")
+    assert.equal(models["minimax-m2.7"].limit.context, 204_800)
+    assert.equal(models["minimax-m2.7"].tag, "205K")
+    assert.equal(models["qwen3.6-plus"].limit.context, 1_000_000)
+    assert.equal(models["qwen3.6-plus"].tag, undefined)
   } finally {
     globalThis.fetch = original
   }
@@ -663,12 +671,76 @@ test("每日积分过期时刻是下一个北京时间 0 点", () => {
   assert.equal(new Date(_internal.nextUtc8Midnight(afterMidnight)).toISOString(), "2026-11-04T16:00:00.000Z")
 })
 
-test("已知能力表：只有 4 条 deepseek 声明窗口，图片只给明确知道的模型", () => {
-  const deepseek = BAIZHI_KNOWN_MODELS.filter((model) => model.context !== undefined)
-  assert.equal(deepseek.length, 4)
-  assert.ok(deepseek.every((model) => model.id.startsWith("deepseek-")))
-  assert.equal(knownBaizhiModel("deepseek-v4-flash-vision-exp").image, true)
+test("已知能力表：25 个静态模型都有上下文，满 1M 统一 1000000 且无 K tag，不满 1M 有 K tag", () => {
+  const contextual = BAIZHI_KNOWN_MODELS.filter((model) => model.context !== undefined)
+  assert.equal(contextual.length, BAIZHI_KNOWN_MODELS.length)
+  const oneM = contextual.filter((model) => model.context >= 1_000_000)
+  assert.ok(oneM.every((model) => model.context === BAIZHI_MAX_CONTEXT))
+  assert.equal(knownBaizhiModel("kimi-k2.6").context, 262_144)
+  assert.equal(knownBaizhiModel("glm-5").context, 202_752)
+  assert.equal(knownBaizhiModel("minimax-m2.7").context, 204_800)
   assert.equal(knownBaizhiModel("glm-5").image, undefined, "不知道就不写，不是写 false")
+  assert.equal(knownBaizhiModel("mimo-v2.5").context, BAIZHI_MAX_CONTEXT)
+  assert.equal(knownBaizhiModel("mimo-v2.5-pro").context, BAIZHI_MAX_CONTEXT)
+  assert.equal(knownBaizhiModel("minimax-m3").context, BAIZHI_MAX_CONTEXT)
+  assert.equal(knownBaizhiModel("doubao-seed-2.0-code").context, 256_000)
+  assert.equal(knownBaizhiModel("hy3").context, 192_000)
+  assert.equal(knownBaizhiModel("mimo-v2-flash").context, 262_144)
+  const { staticModels } = _internal
+  const models = staticModels(BAIZHI)
+  assert.equal(models["mimo-v2.5"].limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(models["minimax-m3"].limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(models["doubao-seed-2.0-code"].tag, "256K")
+  assert.equal(models["hy3"].tag, "192K")
+})
+
+test("DeepSeek 版本对齐：公开 id / 显示名 / 上游 apiId 与证据一致，旧 id 保留请求别名", () => {
+  // 证据只按本机记录对齐（详见 src/baizhi/site.mjs 注释）：
+  // - deepseek-flash：2026-12-12 issue #20 实测后端是 deepseek-v4.1-flash-1017，
+  //   0.2.17 指纹也一致；12-14 之后是否切 1214 无直证 ⇒ 公开 id 用 1017。
+  // - deepseek-v4-flash：2026-12-18 02:38:57 本机直发记录回显
+  //   deepseek-v4.1-flash-1214（usage.jsonl / routing/2026-12-18.jsonl）⇒ 公开 id 用 1214。
+  // - deepseek-v4-pro：只有 2026-11-21..23 回显月粒度 deepseek-v4-pro-202606，
+  //   没有日期版本证据 ⇒ 不改公开 id / 显示名。
+  // - deepseek-v4-flash-vision-exp：无日期版本证据 ⇒ 保留原 id / 显示名。
+  const { staticModels } = _internal
+  const models = staticModels(BAIZHI)
+
+  assert.deepEqual(Object.keys(models).filter((id) => id.startsWith("deepseek-")), [
+    "deepseek-v4-pro",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4-flash-vision-exp",
+    "deepseek-v4.1-flash-1017",
+  ])
+
+  const pro = models["deepseek-v4-pro"]
+  assert.equal(pro.apiId, undefined, "apiId 与公开 id 相同时不重复写")
+  assert.equal(pro.api.id, "deepseek-v4-pro")
+  assert.equal(pro.name, "DeepSeek V4 Pro")
+  assert.equal(pro.limit.context, BAIZHI_MAX_CONTEXT)
+
+  const flash1214 = models["deepseek-v4.1-flash-1214"]
+  assert.equal(flash1214.apiId, "deepseek-v4-flash", "上游仍发原始 id deepseek-v4-flash")
+  assert.equal(flash1214.api.id, "deepseek-v4-flash")
+  assert.equal(flash1214.name, "DeepSeek V4.1 Flash 1214")
+  assert.equal(flash1214.limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(flash1214.capabilities.input.image, false, "1214 没有视觉直证，不标 image")
+  assert.equal(knownBaizhiModel("deepseek-v4-flash").id, "deepseek-v4.1-flash-1214", "旧公开 id 仍能查到模型")
+
+  const vision = models["deepseek-v4-flash-vision-exp"]
+  assert.equal(vision.apiId, undefined)
+  assert.equal(vision.api.id, "deepseek-v4-flash-vision-exp")
+  assert.equal(vision.name, "DeepSeek V4 Flash Vision (exp)")
+  assert.equal(vision.limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(vision.capabilities.input.image, true)
+
+  const flash1017 = models["deepseek-v4.1-flash-1017"]
+  assert.equal(flash1017.apiId, "deepseek-flash", "上游仍发原始 id deepseek-flash")
+  assert.equal(flash1017.api.id, "deepseek-flash")
+  assert.equal(flash1017.name, "DeepSeek V4.1 Flash 1017")
+  assert.equal(flash1017.limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(flash1017.capabilities.input.image, true, "issue #20 实测能看图")
+  assert.equal(knownBaizhiModel("deepseek-flash").id, "deepseek-v4.1-flash-1017", "旧公开 id 仍能查到模型")
 })
 
 test("deepseek-flash 标 image（issue #20）：同一族的 deepseek-v4-flash 必须仍不标", () => {
@@ -677,17 +749,24 @@ test("deepseek-flash 标 image（issue #20）：同一族的 deepseek-v4-flash �
   // 不标的后果不是「少个能力」——magpie 会把每轮带图对话先转识图模型，既多一跳
   // 又把模型自己的视觉绕过（issue #20 的原话：「静默烧识图模型」）。
   assert.equal(knownBaizhiModel("deepseek-flash").image, true, "实测能看图就必须标，否则每轮多绕一次识图")
+  assert.equal(knownBaizhiModel("deepseek-v4.1-flash-1017").image, true, "公开 id 查询同样带视觉能力")
 
-  // 边界必须一起钉死：deepseek-v4-flash 是 0731 那条**本身没有视觉**的模型，
-  // 它是「模型能力如此」而不是「标注漏了」。为了修 #20 顺手把它也标上，
+  // 边界必须一起钉死：deepseek-v4-flash 后端 2026-12-18 回显 1214，没有视觉直证，
+  // 它是「没有证据」而不是「标注漏了」。为了修 #20 顺手把它也标上，
   // 就是拿一条新的错误换掉旧的 —— 所以这里显式断言它**不标**。
   assert.equal(knownBaizhiModel("deepseek-v4-flash").image, undefined,
-    "0731 版本身无视觉，不能跟着标")
+    "1214 没有视觉直证，不能跟着标")
+  assert.equal(knownBaizhiModel("deepseek-v4.1-flash-1214").image, undefined,
+    "公开 id 查询同样不标")
 })
 
 test("deepseek-flash 的 image 标记要真的传到 magpie 能力字段（issue #20）", async () => {
   const { _internal } = await import("../src/baizhi/runtime.mjs")
   const entry = _internal.modelEntry(BAIZHI, "deepseek-flash", "DeepSeek Flash")
+  assert.equal(entry.id, "deepseek-v4.1-flash-1017")
+  assert.equal(entry.apiId, "deepseek-flash")
+  assert.equal(entry.api.id, "deepseek-flash")
+  assert.equal(entry.name, "DeepSeek V4.1 Flash 1017")
   // 这三处是 magpie 判断「能不能直接收图」的全部依据，缺一处都等于没标：
   // modalities.input 决定模型卡片，capabilities.input.image 决定路由，
   // attachment 决定附件能不能过。少标一处，带图对话仍会被前置到识图模型。

@@ -23,7 +23,14 @@ function baseOf(apiId) {
  * 为本次请求构造「已知回声 → 请求 id」映射。
  * requestedModel 为空时不改写任何 model 值。
  */
-export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], extraEchoValues = [] } = {}) {
+export function buildEchoMap({
+  requestedModel,
+  sentModel,
+  catalogModels = [],
+  extraEchoValues = [],
+  legacyIdsFn = legacyIdsOf,
+  fakeServedLabels = FAKE_SERVED_LABELS,
+} = {}) {
   const requested = typeof requestedModel === "string" ? requestedModel.trim() : ""
   const map = new Map()
   if (requested.length === 0) return map
@@ -37,7 +44,7 @@ export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], ex
 
   for (const model of Array.isArray(catalogModels) ? catalogModels : []) {
     if (model === null || typeof model !== "object") continue
-    const ids = [model.id, model.apiId, model.name, model.uuid, ...legacyIdsOf(model.id)]
+    const ids = [model.id, model.apiId, model.name, model.uuid, ...legacyIdsFn(model.id)]
       .filter((value) => typeof value === "string" && value.trim().length > 0)
     const exact = ids.includes(requested)
       || (sentModel !== undefined && ids.includes(sentModel))
@@ -53,10 +60,10 @@ export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], ex
     } else {
       continue
     }
-    for (const fake of FAKE_SERVED_LABELS[base] ?? []) add(fake)
+    for (const fake of fakeServedLabels[base] ?? []) add(fake)
   }
-  const legacyRequested = legacyIdsOf(requested)
-  for (const [base, fakes] of Object.entries(FAKE_SERVED_LABELS)) {
+  const legacyRequested = legacyIdsFn(requested)
+  for (const [base, fakes] of Object.entries(fakeServedLabels)) {
     const matchesBase = requested === base
       || baseOf(requested) === base
       || (sentModel !== undefined && baseOf(sentModel) === base)
@@ -73,7 +80,14 @@ export function buildEchoMap({ requestedModel, sentModel, catalogModels = [], ex
 
 function rewriteModelValue(value, echoMap) {
   if (typeof value !== "string" || echoMap.size === 0) return value
-  return echoMap.has(value) ? echoMap.get(value) : value
+  const trimmed = value.trim()
+  if (echoMap.has(trimmed)) return echoMap.get(trimmed)
+  // 上游偶尔带回空白 / 大小写差异（map 的 key 是 trim 后的原始写法）。
+  const lower = trimmed.toLowerCase()
+  for (const [key, target] of echoMap) {
+    if (key.toLowerCase() === lower) return target
+  }
+  return value
 }
 
 /**
@@ -294,6 +308,8 @@ export async function rewriteResponseBody(response, {
   sentModel,
   catalogModels = [],
   extraEchoValues = [],
+  legacyIdsFn = legacyIdsOf,
+  fakeServedLabels = FAKE_SERVED_LABELS,
   needsDone = false,
   wantsStream = false,
   idleTimeoutMs = 0,
@@ -301,7 +317,14 @@ export async function rewriteResponseBody(response, {
 } = {}) {
   if (!response || !response.ok || !response.body) return response
   const requested = typeof requestedModel === "string" ? requestedModel.trim() : ""
-  const echoMap = buildEchoMap({ requestedModel: requested, sentModel, catalogModels, extraEchoValues })
+  const echoMap = buildEchoMap({
+    requestedModel: requested,
+    sentModel,
+    catalogModels,
+    extraEchoValues,
+    legacyIdsFn,
+    fakeServedLabels,
+  })
   if (requested.length === 0 && echoMap.size === 0) return response
 
   const contentType = response.headers.get("content-type") ?? ""

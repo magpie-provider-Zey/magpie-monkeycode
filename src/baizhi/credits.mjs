@@ -10,6 +10,7 @@ import {
   UA,
 } from "../platform-http.mjs"
 import { solveChallengeYielding } from "../monkeycode/credits.mjs"
+import { baizhiDisplayName, knownBaizhiModel } from "./site.mjs"
 
 /** 钱包读数（已从「分」换算成积分）。 */
 export async function fetchWallet(cookie, site, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
@@ -433,9 +434,8 @@ export async function fetchRemoteModels(apiKey, site, { fetchImpl = fetch, timeo
     if (id.length === 0) continue
     out.push({
       id,
-      name: typeof item.display_name === "string" && item.display_name.trim().length > 0
-        ? item.display_name.trim()
-        : id,
+      // display_name 缺失/带斜杠/不含公开 id 字母数字时，不拿 raw id 顶上。
+      name: baizhiDisplayName(id, item.display_name, knownBaizhiModel(id)?.name),
     })
   }
   if (out.length === 0) throw new Error("百智云：模型目录为空")

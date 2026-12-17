@@ -138,6 +138,13 @@ test("百智云端到端：真实 HTTP、只认 x-api-key、目录能拉到", as
   await once(server, "listening")
   const { port } = server.address()
   const origin = `http://127.0.0.1:${port}`
+  // 远端目录缓存按 API Key 落盘；用临时目录隔离，避免上一次运行的缓存串进来。
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const cacheDir = mkdtempSync(join(tmpdir(), "magpie-baizhi-e2e-"))
+  const prevCache = process.env.MAGPIE_MONKEYCODE_CACHE_DIR
+  process.env.MAGPIE_MONKEYCODE_CACHE_DIR = cacheDir
   try {
     const { BAIZHI: BAIZHI_FOR_TEST } = await import("../src/baizhi/site.mjs")
     const plugin = await makeBaizhiPlugin({
@@ -169,5 +176,8 @@ test("百智云端到端：真实 HTTP、只认 x-api-key、目录能拉到", as
     assert.equal(message.body, body)
   } finally {
     server.close()
+    if (prevCache === undefined) delete process.env.MAGPIE_MONKEYCODE_CACHE_DIR
+    else process.env.MAGPIE_MONKEYCODE_CACHE_DIR = prevCache
+    rmSync(cacheDir, { recursive: true, force: true })
   }
 })

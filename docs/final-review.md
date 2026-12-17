@@ -194,13 +194,13 @@ for (const [name, factory] of [["monkeycode", MonkeyCodeAuthPlugin],
 
 ```
 == monkeycode: 4 models
-  deepseek-flash      | DeepSeek-Flash · 积分 | ctx=1048576
-  deepseek-v4-flash   | DeepSeek-V4-Flash · 积分 | ctx=1048576
-  deepseek-v4-pro     | DeepSeek-V4-Pro · 积分 | ctx=1048576
+  deepseek-flash      | DeepSeek-Flash · 积分 | ctx=1000000
+  deepseek-v4-flash   | DeepSeek-V4-Flash · 积分 | ctx=1000000
+  deepseek-v4-pro     | DeepSeek-V4-Pro · 积分 | ctx=1000000
   glm-5               | GLM-5 · 积分 | ctx=0
 == monkeycodeintl: 4 models（同上）
 == baizhi: 15 models
-  deepseek-v4-pro | DeepSeek V4 Pro | ctx=1048576
+  deepseek-v4-pro | DeepSeek V4 Pro | ctx=1000000
   ...
 ```
 

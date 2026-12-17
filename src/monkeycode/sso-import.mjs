@@ -39,7 +39,7 @@ import { findBrowser } from "../browser-login.mjs"
 // 那是「哪家服务器认哪个参数名」的知识，不在这里复制一遍。
 import { ssoEntryUrlWithInvite } from "../sites.mjs"
 import { exchangeSessionForKey, fetchProfile, resolveTier } from "./credits.mjs"
-import { warmCatalog } from "./catalog.mjs"
+import { accountKeyOf, warmCatalog } from "./catalog.mjs"
 import { parseCredential } from "../credential.mjs"
 
 /** magpie 的账号库位置（Windows / macOS / Linux 同一套约定）。 */
@@ -416,18 +416,25 @@ export async function signInWithBaizhiSession(baizhiCookie, site, { fetchImpl = 
     const issued = await exchangeSessionForKey(cookieHeader, site, { fetchImpl, timeoutMs: 30_000 })
     if (!issued.ok) throw new Error(`已拿到 MonkeyCode 会话，但换取网关凭据失败（${issued.error}）`)
     const profile = await fetchProfile(cookieHeader, site, { fetchImpl, timeoutMs: 30_000 })
+    const credential = {
+      access_token: issued.apiKey,
+      signing_secret: issued.signingSecret,
+      session_cookie: cookieHeader,
+      ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
+    }
     // 顺手把平台目录拉一次落盘，并探测「这个号到底能用哪些」：
     // 模型 id 是平台下发的 UUID（内置快照早对不上），而上架 ≠ 有权限。
-    // 登录成功就落盘目录（不探测：平台清单本身就是这个账号能调什么）。
+    // 账号键必须用带 user_id 的最终凭据算（与之后 provider.models / loader 一致），
+    // 并带上 credential 让可用性探测能在后台排上。
     const tier = await resolveTier(cookieHeader, site, { fetchImpl }).catch(() => undefined)
-    await warmCatalog(cookieHeader, site, { fetchImpl, tier }).catch(() => {})
+    await warmCatalog(cookieHeader, site, {
+      fetchImpl,
+      tier,
+      credential,
+      account: accountKeyOf({ credential }),
+    }).catch(() => {})
     return {
-      credential: {
-        access_token: issued.apiKey,
-        signing_secret: issued.signingSecret,
-        session_cookie: cookieHeader,
-        ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
-      },
+      credential,
       // 上游 status 给的是 `name`（credits.mjs 归一成 `nickname`）—— nicknameOf 两个都认。
       nickname: nicknameOf(profile),
       userId: profile?.userId,

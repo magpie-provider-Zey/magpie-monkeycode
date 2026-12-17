@@ -220,18 +220,23 @@ test("签名 prompt：没有 system 的请求必须补 FALLBACK_SYSTEM（否则�
   assert.equal(signingPrompt(parseBodyQuietly(patched)), FALLBACK_SYSTEM)
 })
 
-test("上下文窗口：只有实测过 1M 的 deepseek flash 系列按下限 1M 报（平台 200K 是软配置）", async () => {
+test("上下文窗口：只有实测过 1M 的 deepseek flash 系列按下限 1M 报（平台 200K 是软配置），且统一写成 1,000,000", async () => {
   const { entryOf, KNOWN_CONTEXT } = await import("../src/monkeycode/catalog.mjs")
   const base = { id: "u", output_limit: 32000, interface_type: "anthropic", context_limit: 200000 }
   const quietLookup = { contextLookup: () => undefined }
   // 实测 500K 都能过的两条：平台标 200K 也要抬到 1M（magpie 以此决定何时压缩上下文）。
-  assert.equal(entryOf({ ...base, model: "deepseek-flash" }, quietLookup).context, 1048576)
-  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-flash" }, quietLookup).context, 1048576)
-  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-v4-flash" }, quietLookup).context, 1048576)
-  assert.equal(entryOf({ ...base, model: "deepseek-v4.1-flash-1214" }, quietLookup).context, 1048576, "新公开 id 也保留 1M 窗口")
-  assert.equal(KNOWN_CONTEXT, 1048576)
-  // 平台给得更大时不被压小。
-  assert.equal(entryOf({ ...base, model: "deepseek-flash", context_limit: 2000000 }, quietLookup).context, 2000000)
+  // 统一写 1,000,000：前端 ctxShort(1e6) 才显示 `1M`，1,048,576 会变 `1.0M`。
+  assert.equal(entryOf({ ...base, model: "deepseek-flash" }, quietLookup).context, 1_000_000)
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-flash" }, quietLookup).context, 1_000_000)
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-v4-flash" }, quietLookup).context, 1_000_000)
+  assert.equal(entryOf({ ...base, model: "deepseek-v4.1-flash-1214" }, quietLookup).context, 1_000_000, "新公开 id 也保留 1M 窗口")
+  assert.equal(KNOWN_CONTEXT, 1_000_000)
+  // 平台给得更大时也钳制到 1,000,000（不写 2,000,000）。
+  assert.equal(entryOf({ ...base, model: "deepseek-flash", context_limit: 2000000 }, quietLookup).context, 1_000_000)
+  // 模型库查到 >=1M 同样钳制。
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/minimax-m2.5", context_limit: 0 }, {
+    contextLookup: () => 1_048_576,
+  }).context, 1_000_000)
 })
 
 test("上下文窗口：其余 anthropic 模型照平台值，平台没给才查模型库（不许一刀切 1M）", async () => {

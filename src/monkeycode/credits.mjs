@@ -268,6 +268,8 @@ export async function fetchPlan(cookie, site, { fetchImpl = fetch, timeoutMs = 1
   const unwrapped = unwrapEnvelope(response.data)
   if (!unwrapped.ok) return undefined
   const plan = typeof unwrapped.value.plan === "string" ? unwrapped.value.plan.trim().toLowerCase() : ""
+  // 官方前端把 flagship 当旗舰档（ultra）的别名。
+  if (plan === "flagship") return "ultra"
   return plan === "basic" || plan === "pro" || plan === "ultra" ? plan : undefined
 }
 
@@ -291,6 +293,9 @@ export async function resolveTier(cookie, site, { fetchImpl = fetch } = {}) {
   if (!wallet.ok) return undefined
   const limit = wallet.dailyTokenLimit
   if (typeof limit !== "number" || !Number.isFinite(limit)) return undefined
+  // 2026-11-11 起 basic 账号的 daily_token_limit 变成 0（pro / ultra 仍有日额度）。
+  // 钱包读成功且明确是 0 ⇒ 保守按 basic 处理（拿不到档位时只会多拦 pro / ultra，不会误放）。
+  if (limit === 0) return "basic"
   const hit = Object.entries(PLAN_DAILY_LIMIT).find(([, daily]) => daily === limit)
   return hit?.[0]
 }

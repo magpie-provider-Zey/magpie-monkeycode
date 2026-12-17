@@ -489,8 +489,8 @@ POST /api/v1/users/wallet/checkin {captcha_token}
 
 ### 能力字段
 
-- 上下文窗口只在**有实测证据**的 DeepSeek 系上声明 `1,048,576`（服务端 400 原文：
-  `maximum context length is 1048576 tokens`）。其它模型未实测就不声明 ——
+- 上下文窗口只在**有实测证据**的 DeepSeek 系上声明 `1,000,000`（服务端 400 原文作证是 1M 上限；
+  对外统一写 1,000,000，magpie 前端才显示 `1M`）。其它模型未实测就不声明 ——
   这个字段会被 agent 拿去算压缩阈值，谎报比缺一条进度条代价大得多。
 - 不声明 `reasoning` 档位：MonkeyCode 没有下发「每个模型支持哪些思考档位」的元数据，编一张表就是假能力。
 - 图片能力只给明确能看图的模型标 `image`，其余一律 `["text"]`（五个模态键都写布尔，省略会被 models.dev 裸 id 投票误判）。
@@ -532,10 +532,21 @@ anthropic-version: 2023-06-01
 
 远端**没有能力字段**（窗口、图片都没有），所以：
 
-- 窗口只从本地已知表补，且只给 4 条 DeepSeek（1,048,576，服务端 400 原文作证）；
-- 图片只给明确知道能看图的 5 个模型；
+- 窗口从本地已知表补：满 1M 的 DeepSeek / Qwen 统一写 1,000,000（显示 1M）；不满 1M 的保留真实值并写 K tag（Kimi 262144→262K、GLM 202752→203K、MiniMax 204800→205K）；
+- 图片只给明确知道能看图的模型（当前已知表 6 条）；
 - 未知模型照常列出，但不声明窗口、不声明图片 —— 省略比谎报安全；
 - 远端失败退回 15 条内置表，**不返回空表**（空表会让用户的模型列表整片消失）。
+
+**公开 id ↔ 上游 apiId（DeepSeek 版本对齐，2026-12-18）**：`BAIZHI_KNOWN_MODELS` 的 `id` 是 magpie 公开 id，`apiId` 是上游请求体里认的原始 id（省略时同 `id`），`aliases` 是旧公开 id（仍可作为请求键），`echoAliases` 是已知上游回声标签。出站时公开 id / 旧别名 / apiId 都映射回 `apiId`；响应 JSON/SSE 的 `model` 命中本次请求模型或已知回声标签时归一为公开 id，未知值透传。百智云 loader 调用共享 `rewriteResponseBody` 时显式传空的 `legacyIdsFn` / `fakeServedLabels`，避免 MonkeyCode 的旧 id / 假标签串到百智云另一个模型（`deepseek-flash` 同时是百智云上游原始 id 和 MonkeyCode 旧公开 id）。
+
+| 公开 id | 上游 apiId | 显示名 | 实际日期版本 | 依据与确定性 |
+|---|---|---|---|---|
+| `deepseek-v4.1-flash-1214` | `deepseek-v4-flash` | DeepSeek V4.1 Flash 1214 | 1214 | 2026-12-18 02:38:57 本机 `usage.jsonl:105164` + `routing/2026-12-18.jsonl:5799` 直发 `baizhi/deepseek-v4-flash`，响应 `model=deepseek-v4.1-flash-1214`（单次样本）；旧注释的 0731 无本地直证，且与 0.2.17 指纹 1017 及本次抓包不一致，已删 |
+| `deepseek-v4.1-flash-1017` | `deepseek-flash` | DeepSeek V4.1 Flash 1017 | 1017 | 2026-12-12 issue #20 实测多模态 `deepseek-v4.1-flash-1017`（input tokens 35 → 226，见 `src/baizhi/site.mjs` / `tests/baizhi.test.mjs`）；2026-11-04 0.2.17 指纹一致（`CHANGELOG.md:607`、`docs/monkeycode-model-billing.md:254-263`）。12-14 官方 `deepseek-flash` 别名口径改为最新 1214（`CHANGELOG.md:155-158`），百智云此 id 在 12-12 后无复测，**是否已切 1214 未验证**；后端若回 `deepseek-v4.1-flash-1214` 标签原样透传，不伪装成 1017 |
+| `deepseek-v4-pro` | 同名 | DeepSeek V4 Pro | 未验证 | 无日期版本证据；2026-11-21..23 本机直发记录回显 `deepseek-v4-pro-202606`（月粒度标签，不是日期版本），仅把它加进 `echoAliases`，不改公开 id / 显示名 |
+| `deepseek-v4-flash-vision-exp` | 同名 | DeepSeek V4 Flash Vision (exp) | 未验证 | 无日期版本证据（仅有 2026-11-16 provider_test 200 记录），保留原 id / 显示名 / image 标记 |
+
+远端目录（`~/.cache/magpie/baizhi-models-__<hash>.json`）只出现上述 4 个 DeepSeek id，没有其它 DeepSeek id；旧公开 id `deepseek-v4-flash` / `deepseek-flash` 作为 `aliases` 继续接受请求并在回显时归一为新公开 id。
 
 ### 积分
 

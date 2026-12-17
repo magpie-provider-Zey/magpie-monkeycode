@@ -37,7 +37,8 @@ import { readDesktopBaizhiSession, readDesktopMonkeyCodeSession } from "./deskto
 // 账号库读盘只有一份实现（前缀判据 / 坏库 → ok:false 都在里面），见 provision.mjs。
 import { readProvisionedAccounts } from "./provision.mjs"
 import { loginWithPassword } from "./password-login.mjs"
-import { accountKeyOf, canonicalPublicId, filterByTier, hideCreditTwins, isStale, legacyIdsOf, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
+import { accountKeyOf, canonicalPublicId, filterByTier, hideCreditTwins, isStale, legacyIdsOf, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, requiredTierOf, TIER_LABELS, tierBlockedModel, warmCatalog } from "./catalog.mjs"
+import { modelTagFor, normalizeContext } from "../model-limits.mjs"
 // 百智云的两件，只用于回答「窗口里读到的那枚 cookie 算不算登录完成」：
 // BAIZHI 给出控制台的 profile 端点与 cookie 名，fetchProfile 是那个只读查询本身。
 // 它们不碰百智云的推理链路，也不参与国际站的任何判断（国际站不认百智云 SSO）。
@@ -151,7 +152,6 @@ import {
 import { FALLBACK_SYSTEM, gatewayHeaders, isUsableCredential, parseBodyQuietly, parseCredential, signInSuccess, signingPrompt } from "./signing.mjs"
 
 const SDK = "@ai-sdk/anthropic"
-const MAX_OUTPUT = 64_000
 
 /**
  * 协议 → 宿主该用的 SDK 包名。**model.api.npm 决定请求路径**（magpie 按 SDK 拼 URL）：
@@ -170,6 +170,41 @@ const SDK_BY_PROTOCOL = Object.freeze({
 })
 
 /**
+ * 目录选择的唯一实现：`configModels`（实际列出的模型）与 `tierCoverageText`
+ * （额度卡片报数）共用，保证「当前档位够得着几条」与列表实际过滤一致
+ * （含 accessLevel、档位未知保守过滤、过滤为空回退）。
+ */
+function selectCatalogModels(cached, tier) {
+  const hideUnlisted = process.env.MAGPIE_MONKEYCODE_HIDE_UNLISTED === "1"
+  const showAllTiers = process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS === "1"
+  // 平台目录给的就是「这个账号能调什么」（按权限 / 订阅过滤过的）。
+  // 落盘时按订阅档位收窄过，这里再按同一条规则筛一遍（幂等）。
+  const visible = tier === undefined ? cached.models : filterByTier(cached.models, tier)
+  // 探测结论说「网关根本没有这个模型」的，直接不列 —— 平台目录会列没上架的东西
+  // （国内站实测 44 条里 10 条回 `模型不存在或无权访问`）。`unknown` 一律保留：
+  // 一次超时不该把好模型弄没。
+  const alive = visible.filter((model) => model.verdict !== "absent")
+  // 两阶段筛：先去掉「未上架」（可选），再按档位。写成两段是为了在
+  // 「一条都不剩」时能退回去 —— 档位判错 / 目录异常时宁可多列，也不给空列表。
+  const candidates = hideUnlisted ? alive.filter((model) => model.hidden !== true) : alive
+  // ⚠ 探测把**全部**条目标成 absent 时必须退回原目录：凭据过期 / 网关抖动会让一次
+  // 刷新把整个模型列表写空（README 铁律 5：config.models 必须有内容）。代价不对称 ——
+  // 多列一条只是点了报错，列空了是整个 provider 在界面上消失。
+  const base = candidates.length > 0 ? candidates : visible
+  // 档位未知时也保守过滤：只放行无前缀 / basic（pro / ultra 必 403），结果为空再回退。
+  // 要看全量：MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1。
+  const allowed = showAllTiers ? base : base.filter((model) => !tierBlockedModel(model, tier))
+  // 同 base 的「档位条目 + 无前缀积分条目」是同一模型的两条计费记录
+  // （国内站 deepseek-flash 实测两条字段逐项相同、只差 UUID 和 129 秒），
+  // 对账号没区别时列两条只会让人选两次。保留档位那条。
+  // 想看全量：MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1（hideCreditTwins 自己的逃生阀）。
+  const usable = allowed.length > 0 ? allowed : base
+  const deduped = hideCreditTwins(usable)
+  const shown = deduped.length > 0 ? deduped : base
+  return { visible, alive, candidates, base, allowed, usable, shown, showAllTiers, hideUnlisted }
+}
+
+/**
  * 模型目录：**优先用平台下发的缓存**，没有才用内置快照。
  *
  * 缓存由登录后的后台刷新写入（见 auth.usage 与 signInWithSso）—— 这里只读文件，
@@ -180,56 +215,38 @@ function configModels(site, { account } = {}) {
   const cached = readCatalog(site.id, { account })
   if (cached !== undefined && cached.models.length > 0) {
     const out = {}
-    // 平台目录给的就是「这个账号能调什么」（按权限 / 订阅过滤过的）。
-    // 落盘时按订阅档位收窄过，这里再按同一条规则筛一遍（幂等）：老缓存没存 tier
-    // 就原样列出，不会因为某次刷新没带档位而把 pro / ultra 放回来。
-    //
-    // ⚠ 0.2.51 起 `filterByTier` 默认**不再收窄**（要旧行为设
-    // MAGPIE_MONKEYCODE_TIER_FILTER=1），所以这里看到的就是平台目录的全部条目。
-    // 超出账号档位的那些不会藏掉，而是在名字后标「需 Pro 档」—— 实测那种条目
-    // 网关回 403，藏起来只会让人以为插件漏了模型。
-    const visible = cached.tier === undefined ? cached.models : filterByTier(cached.models, cached.tier)
-    // 平台标了「未上架」的条目默认也列（实测能调），嫌列表长可以设
-    // MAGPIE_MONKEYCODE_HIDE_UNLISTED=1 关掉。
-    const hideUnlisted = process.env.MAGPIE_MONKEYCODE_HIDE_UNLISTED === "1"
-    // 默认**只列这个账号真能调的条目**（档位不够的一律不进列表）。
-    // 理由：名字后缀「需 Pro 档」放在 chip 上根本压不住信息量 —— 能用的和点了会 403 的
-    // 混在一个列表里，用户还是不知道该选哪个。被挡住的条数改在额度卡片的
-    // 「当前档位」那一行说清（见 tierCoverageText）。
-    // 要看全量：MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1。
-    const showAllTiers = process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS === "1"
-    // 探测结论说「网关根本没有这个模型」的，直接不列 —— 平台目录会列没上架的东西
-    // （国内站实测 44 条里 10 条回 `模型不存在或无权访问`）。`unknown` 一律保留：
-    // 一次超时不该把好模型弄没。
-    const alive = visible.filter((model) => model.verdict !== "absent")
-    // 两阶段筛：先去掉「未上架」（可选），再按档位。写成两段是为了在
-    // 「一条都不剩」时能退回去 —— 档位判错 / 目录异常时宁可多列，也不给空列表。
-    const candidates = hideUnlisted ? alive.filter((model) => model.hidden !== true) : alive
-    // ⚠ 探测把**全部**条目标成 absent 时必须退回原目录：凭据过期 / 网关抖动会让一次
-    // 刷新把整个模型列表写空（README 铁律 5：config.models 必须有内容）。代价不对称 ——
-    // 多列一条只是点了报错，列空了是整个 provider 在界面上消失。
-    const base = candidates.length > 0 ? candidates : visible
-    const allowed = showAllTiers ? base : base.filter((model) => !tierBlocked(model.apiId, cached.tier))
-    // 同 base 的「档位条目 + 无前缀积分条目」是同一模型的两条计费记录
-    // （国内站 deepseek-flash 实测两条字段逐项相同、只差 UUID 和 129 秒），
-    // 对账号没区别时列两条只会让人选两次。保留档位那条。
-    // 想看全量：MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1（hideCreditTwins 自己的逃生阀）。
-    const deduped = hideCreditTwins(allowed.length > 0 ? allowed : base)
-    const shown = deduped.length > 0 ? deduped : base
+    // ⚠ config 钩子没有当前账号（account === undefined）时**不能**拿共享缓存里的
+    // tier 当自己的 —— 多账号下那可能是另一个账号的档位。按「档位未知」保守过滤
+    // （只留无前缀 / basic，结果为空再回退原目录），与 provider.models 的按账号结果
+    // 尽量不互相矛盾。
+    const tier = account === undefined ? undefined : cached.tier
+    const { shown } = selectCatalogModels(cached, tier)
     for (const model of shown) {
-      const blocked = tierBlocked(model.apiId, cached.tier)
+      const blocked = tierBlockedModel(model, tier)
       const protocol = model.protocol ?? "anthropic"
       const npm = SDK_BY_PROTOCOL[protocol] ?? SDK
       // 名字只说「这是什么模型」；贵不贵由下面的 rate 徽章表达（magpie 显示成 `0.1×`）。
       const baseName = prettyModelName(model.name)
       // 只有「全部列出」模式下才需要解释为什么这条不能用 —— 默认模式里不会出现这种条目。
-      const marks = blocked ? [`需 ${tierLabelOf(model.apiId)} 档`] : []
+      // 档位标签统一走 requiredTierOf（含 accessLevel / flagship → ultra）+ TIER_LABELS。
+      const needTier = requiredTierOf(model)
+      const requiredTier = needTier === undefined ? "" : (TIER_LABELS[needTier] ?? needTier)
+      const marks = blocked && requiredTier.length > 0 ? [`需 ${requiredTier} 档`] : []
       const reasoning = model.thinking === true
       const toolcall = model.toolcall !== false
       const levels = Array.isArray(model.thinkingLevels) ? model.thinkingLevels : []
       const variants = levels.length > 0
         ? Object.fromEntries(levels.map((level) => [String(level), {}]))
         : {}
+      // 上下文归一（旧缓存里的 1,048,576 / 2,000,000 也在这里收成 1,000,000）。
+      const context = normalizeContext(model.context)
+      const output = Number(model.output) > 0 && Number.isFinite(Number(model.output)) ? Number(model.output) : 0
+      const limit = {
+        ...(context > 0 ? { context } : {}),
+        ...(output > 0 ? { output } : {}),
+      }
+      const tag = modelTagFor(context, model.tag)
+      const rate = Number(model.price) > 0 ? Number(model.price) / BASE_INPUT_PRICE : undefined
       out[model.id] = {
         id: model.id,
         name: marks.length === 0 ? baseName : `${baseName}（${marks.join(" · ")}）`,
@@ -242,15 +259,11 @@ function configModels(site, { account } = {}) {
         // 这是**按平台价目算出来的相对倍数**，不是官方宣称的「模型倍率」
         // （官方没有公开倍率表，见 catalog.mjs 的 BASE_INPUT_PRICE 注释）。
         // 价格拿不到就不写这个字段 —— 不编一个数字出来。
-        ...(Number(model.price) > 0 ? { rate: Number(model.price) / BASE_INPUT_PRICE } : {}),
-        // 窗口按目录里的值来：只有 deepseek flash 系列抬到 1M（有实测），其余照平台值。
-        limit: {
-          // ⚠ 平台没给（0）时**不能**退回 KNOWN_CONTEXT：那条路正是 1M 本身，
-          // 等于把上面这句注释反过来做（实测 Responses 条目平台不给 context_limit）。
-          // 0 = 让 magpie 自己去查模型库（HOOKS 十一之三），不编一个数字。
-          context: Number(model.context) > 0 ? Number(model.context) : 0,
-          output: Number(model.output) > 0 ? Number(model.output) : MAX_OUTPUT,
-        },
+        ...(rate === undefined ? {} : { rate }),
+        // 只在拿到真实值时才写 limit.context / limit.output（不猜 64,000 之类的默认值）。
+        ...(Object.keys(limit).length > 0 ? { limit } : {}),
+        // <1M 的上下文用模型 tag 显示 K 值（前端只给 >=1M 画 1M 徽章）；已有 tag 合并保留。
+        ...(tag.length > 0 ? { tag } : {}),
         modalities: { input: model.image ? ["text", "image"] : ["text"], output: ["text"] },
         capabilities: {
           temperature: true,
@@ -266,7 +279,8 @@ function configModels(site, { account } = {}) {
         release_date: "",
         // 平台没有下发思考档位时不编（只有上游给了 reasoning_efforts 才列）。
         variants,
-        ...(model.free ? { free: true } : {}),
+        // free 与 rate 互斥：有倍率就不是免费。
+        ...(rate === undefined && model.free ? { free: true } : {}),
       }
     }
     return out
@@ -277,7 +291,9 @@ function configModels(site, { account } = {}) {
 /** 内置快照（平台目录拉不到时的兜底；名字与窗口都来自旧快照，可能过期）。 */
 function builtinModels(site) {
   const out = {}
-  for (const [id, name, context, apiId] of site.models) {
+  for (const [id, name, rawContext, apiId] of site.models) {
+    const context = normalizeContext(rawContext)
+    const tag = modelTagFor(context, undefined)
     out[id] = {
       id,
       name,
@@ -286,8 +302,9 @@ function builtinModels(site) {
       api: { id: apiId ?? id, url: site.gatewayBaseUrl, npm: SDK },
       status: "active",
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-      // context 为 0 = 厂商没有下发窗口，不编造（agent 据此决定何时压缩）。
-      limit: { context: context ?? 0, output: MAX_OUTPUT },
+      // 未知窗口不写 limit.context；不编造 output 默认值。
+      ...(context > 0 ? { limit: { context } } : {}),
+      ...(tag.length > 0 ? { tag } : {}),
       // config 钩子的静态模型走 modalities；provider.models 路径的字段是 capabilities。
       modalities: { input: ["text"], output: ["text"] },
       capabilities: {
@@ -327,10 +344,15 @@ function builtinModels(site) {
  */
 async function warmSignInCatalog(cookie, site, fetchImpl, credential) {
   const tier = await resolveTier(cookie, site, { fetchImpl }).catch(() => undefined)
+  // 账号键必须与之后 provider.models / loader 用保存凭据算出来的键一致：
+  // 调用方要在 profile 拿到 user_id 之后、把 user_id 拼进 credential 再调这里，
+  // 否则这里落成 key:<hash> 而读取时是 uid:<id>，两边对不上只能退回内置快照。
+  const account = credential === undefined ? undefined : accountKeyOf({ credential })
   return warmCatalog(cookie, site, {
     fetchImpl,
     tier,
     ...(credential === undefined ? {} : { credential }),
+    ...(account === undefined ? {} : { account }),
   }).catch(() => {})
 }
 
@@ -343,25 +365,33 @@ function credentialOf(auth) {
 }
 
 /**
- * 「当前档位」这一行要说的第二半句：这个档位在**当前目录**里够得着几条。
+ * 「当前档位」这一行要说的第二半句：这个账号在**当前目录**里够得着几条。
  *
  * 用户看到 pro / ultra 条目会问「为什么我点了不行」，答案就是账号档位。
  * 读不到目录就不说条数 —— 不猜。
+ *
+ * 过滤与计数直接复用 `selectCatalogModels` / `tierBlockedModel`，与 `configModels`
+ * 实际列出的列表一致（含 accessLevel、档位未知保守过滤、过滤为空回退原目录）。
  */
-function tierCoverageText(site, tier, account) {
+function tierCoverageText(site, account) {
   const catalog = readCatalog(site.id, { account })
   if (catalog === undefined || catalog.models.length === 0) return ""
-  // 只算「网关真认」的条目 —— 被探测判成 absent 的不该出现在分母里。
-  const alive = catalog.models.filter((model) => model.verdict !== "absent")
-  if (tier === undefined) return `目录 ${alive.length} 条`
-  const usable = alive.filter((model) => !tierBlocked(model.apiId, tier))
-  // ⚠ 必须跟 `configModels` 用同一套去重再报数：0.2.53 起同 base 的积分孪生会被隐藏，
-  // 这里若还按去重前的条数说「27 条可用」，而列表只有 13 条，就是自己打自己的脸。
-  const shown = hideCreditTwins(usable)
-  const blocked = alive.length - usable.length
-  return blocked > 0
-    ? `${shown.length} 条可用 · 另有 ${blocked} 条需更高档位（已隐藏）`
-    : `${shown.length} 条可用（目录 ${alive.length} 条）`
+  // 档位口径与 configModels 相同：account 未给时按「档位未知」保守过滤。
+  const tier = account === undefined ? undefined : catalog.tier
+  const { alive, base, allowed, shown, showAllTiers } = selectCatalogModels(catalog, tier)
+  const blockedInBase = base.filter((model) => tierBlockedModel(model, tier)).length
+  const blockedShown = shown.filter((model) => tierBlockedModel(model, tier)).length
+  if (showAllTiers && blockedShown > 0) {
+    return `${shown.length} 条（目录 ${alive.length} 条，另有 ${blockedShown} 条需更高档位已标出）`
+  }
+  if (!showAllTiers && allowed.length === 0 && blockedInBase > 0) {
+    // configModels 过滤为空会回退原目录（条目标「需 X 档」）—— 报数也必须按回退后的列表。
+    return `${shown.length} 条（过滤为空已回退原目录，其中 ${blockedShown} 条需更高档位）`
+  }
+  if (!showAllTiers && blockedInBase > 0) {
+    return `${shown.length} 条可用 · 另有 ${blockedInBase} 条需更高档位（已隐藏）`
+  }
+  return `${shown.length} 条可用（目录 ${alive.length} 条）`
 }
 
 /** 读一次额度与订阅，拼成 magpie 的 usage 形状。
@@ -467,7 +497,7 @@ async function readUsage(site, credential, fetchImpl, { now, account } = {}) {
 
   // 档位行放最前：第一眼要看到「这个号是什么档、目录里够得着几条」，
   // 后面才是额度明细。模型名里的「需 Pro 档」就是靠这一行解释的。
-  const coverage = tierCoverageText(site, plan, account)
+  const coverage = tierCoverageText(site, account)
   const tierName = plan === undefined ? "档位未知" : `MonkeyCode ${PLAN_LABELS[plan] ?? plan}`
   windows.unshift(usageWindow({
     name: "当前档位",
@@ -540,15 +570,19 @@ async function signInWithBrowser(site, { fetchImpl, signal } = {}) {
   const cookie = credential.session_cookie
   const profile = await fetchProfile(cookie, site, { fetchImpl })
   const nickname = profile?.nickname
+  // 先把 user_id 拼进凭据再落目录：目录按账号隔离（uid:<id>），provider.models /
+  // loader 之后读到的是带 user_id 的凭据；这里若还用无 user_id 的旧对象，键会变成
+  // key:<hash>，两边对不上就退回内置快照。
+  const savedCredential = { ...credential, ...(profile?.userId === undefined ? {} : { user_id: profile.userId }) }
   // 登录成功的**这一刻**就把「这个账号能调什么」落盘：magpie 紧接着会调
   // `provider.models`，而那里只读缓存（钩子里发网络请求就会变成「已登录但
   // 无法列出它」）。失败不阻塞登录 —— 拉不到就退回内置快照。
-  await warmSignInCatalog(cookie, site, fetchImpl, credential)
+  await warmSignInCatalog(cookie, site, fetchImpl, savedCredential)
   return signInSuccess({
     // MonkeyCode 的凭据是「一次性签发的静态材料」，没有 refresh_token ——
     // 整份 JSON 进 access；refresh 由 signInSuccess 填同一份（那一格是
     // magpie 的「存不存得下」开关，见 src/credential.mjs）。
-    access: JSON.stringify({ ...credential, ...(profile?.userId === undefined ? {} : { user_id: profile.userId }) }),
+    access: JSON.stringify(savedCredential),
     expires: 0,
     accountId: nickname ?? "",
     uid: profile?.userId ?? "",
@@ -682,18 +716,16 @@ export function makePlugin(site) {
                     if (!issued.ok) {
                       return { type: "failed", error: `登录成功，但换取网关凭据失败（${issued.error}）` }
                     }
-                    await warmSignInCatalog(session.cookie, site, undefined, {
+                    const profile = await fetchProfile(session.cookie, site)
+                    const savedCredential = {
                       access_token: issued.apiKey,
                       signing_secret: issued.signingSecret,
-                    })
-                    const profile = await fetchProfile(session.cookie, site)
+                      session_cookie: session.cookie,
+                      ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
+                    }
+                    await warmSignInCatalog(session.cookie, site, undefined, savedCredential)
                     return signInSuccess({
-                      access: JSON.stringify({
-                        access_token: issued.apiKey,
-                        signing_secret: issued.signingSecret,
-                        session_cookie: session.cookie,
-                        ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
-                      }),
+                      access: JSON.stringify(savedCredential),
                       expires: 0,
                       accountId: profile?.nickname ?? "",
                       uid: profile?.userId ?? "",
@@ -765,18 +797,16 @@ export function makePlugin(site) {
                           + "桌面版里的登录可能已经过期 —— 重新打开桌面版登录一次即可。",
                       }
                     }
-                    await warmSignInCatalog(desk.cookie, site, undefined, {
+                    const profile = await fetchProfile(desk.cookie, site)
+                    const savedCredential = {
                       access_token: issued.apiKey,
                       signing_secret: issued.signingSecret,
-                    })
-                    const profile = await fetchProfile(desk.cookie, site)
+                      session_cookie: desk.cookie,
+                      ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
+                    }
+                    await warmSignInCatalog(desk.cookie, site, undefined, savedCredential)
                     return signInSuccess({
-                      access: JSON.stringify({
-                        access_token: issued.apiKey,
-                        signing_secret: issued.signingSecret,
-                        session_cookie: desk.cookie,
-                        ...(profile?.userId === undefined ? {} : { user_id: profile.userId }),
-                      }),
+                      access: JSON.stringify(savedCredential),
                       expires: 0,
                       accountId: profile?.nickname ?? "",
                       uid: profile?.userId ?? "",

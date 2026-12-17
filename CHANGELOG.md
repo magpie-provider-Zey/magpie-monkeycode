@@ -3,6 +3,27 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-18 百智云 DeepSeek 版本对齐
+
+**改了什么**
+
+- **百智云 DeepSeek 公开 id 按本机证据对齐版本**：`deepseek-v4-flash` 的公开 id 改为 `deepseek-v4.1-flash-1214`（显示名 `DeepSeek V4.1 Flash 1214`；依据 2026-12-18 02:38:57 本机 `usage.jsonl:105164` / `routing/2026-12-18.jsonl:5799` 直发 `baizhi/deepseek-v4-flash` 回显 `deepseek-v4.1-flash-1214`，单次样本）；`deepseek-flash` 的公开 id 改为 `deepseek-v4.1-flash-1017`（显示名 `DeepSeek V4.1 Flash 1017`，保留 image；依据 2026-12-12 issue #20 实测与 0.2.17 指纹，12-14 后是否切 1214 未验证）。旧公开 id 继续作为请求别名，出站仍发上游原始 `api.id`。
+- **百智云 DeepSeek 出站与回显映射显式化**：`BAIZHI_KNOWN_MODELS` 增加 `id`（公开 id）/ `apiId`（上游原始 id）/ `aliases`（旧公开 id）/ `echoAliases`（已知后端回声）；loader 把公开 id、旧别名、apiId 都映射到上游 `apiId`，JSON / SSE 回显归一为公开 id（含 `deepseek-v4-pro-202606` 月粒度标签）；百智云调用共享 `rewriteResponseBody` 时关闭 MonkeyCode 的旧 id / 假标签表，避免 `deepseek-flash` 在两家之间串味。
+- **无日期证据的不改名**：`deepseek-v4-pro`、`deepseek-v4-flash-vision-exp` 保留原公开 id 与显示名；旧注释里「`deepseek-v4-flash` 是 0731」没有本地直证且与 11-04 指纹 / 12-18 抓包冲突，已更正并删掉 0731 回声映射。
+- **百智云远端目录额外 10 个模型补齐上下文**：按 3426 主机元数据补 `doubao-seed-2.0-code`（256K）、`doubao-seed-2.0-pro`（229K）、`glm-4.5-air`（131K）、`hy3`（192K）、`mimo-v2-flash`（262K）以及 `mimo-v2.5` / `mimo-v2.5-pro` / `minimax-m3` / `qwen3.7-max` / `qwen3.7-plus`（统一写 1,000,000 显示 1M），远端放出的模型不再出现 1,048,576 / 空白上下文。
+- **文档与测试**：README / `docs/internals.md` / `NOTICE.md` / `src/monkeycode/catalog.mjs` 注释同步；`tests/baizhi.test.mjs` 新增静态公开 id / 显示名 / apiId / image 断言，`tests/model-catalog-fixes.test.mjs` 新增 1214 / 1017 / vision-exp / pro 回显防串味用例。
+
+**怎么验证**
+
+- `npm test`：591 tests，591 pass / 0 fail（exit 0）。
+- `npm run check`：通过 49 · 警告 0 · 失败 0（exit 0）。
+
+**未验证**
+
+- 未执行 `magpie plugin off/on`、未重启网关、未发真实上游请求（规则禁止）；运行中的 3425 是否已加载本次改动未验证。
+- `deepseek-flash` 在百智云是否已随 12-14 官方别名口径切到 1214 未验证（最近直证仍是 12-12 的 1017）；`deepseek-v4-pro` / `deepseek-v4-flash-vision-exp` 的实际日期版本无本地证据，未改名。
+- `deepseek-v4-flash` 的 1214 判定来自 12-18 单次本机响应，样本量 1。
+
 ## 0.2.56-dev（未发布）— 2026-12-17 账号 401 排查
 
 **改了什么**
@@ -11,6 +32,7 @@
 - **签到预检拦住已失效会话**：`claimCheckin` 在签到状态读取后先看钱包结果，401/403 直接返回 `failed`（说明推理仍可用），不再白算 PoW、不再打 challenge / redeem / checkin 写请求。
 - **403 错误分类补齐 `X-Magpie-Sign-In`**：签名 / 凭据类 403（`code=session_expired`）带 `expired`；风控与未确认的普通 403（`code=upstream_error`）带 `kept`，避免宿主把非登录问题摘账号。
 - **SSE 末行无换行时补 `[DONE]` 不再粘连**：流末尾是没有换行符的 data 行时，先补 `\n` 再写 `data: [DONE]`；此前会把 `[DONE]` 直接粘在上一条 JSON 后面导致消费方解析不到。
+- **百智云 15 个静态模型补齐上下文**：DeepSeek / Qwen 统一写 `1,000,000`（显示 `1M`）；Kimi `262,144`（`262K`）、GLM `202,752`（`203K`）、MiniMax `204,800`（`205K`）保留真实值并生成 K tag。
 - **文档**：README 在「额度与签到」补充说明「账号卡片显示 401 ≠ 推理失效」与 403 头语义。
 
 **怎么验证**
