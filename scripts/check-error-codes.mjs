@@ -3,8 +3,18 @@
 //
 //   node scripts/check-error-codes.mjs [插件目录] [--json]
 //
-// 抓的是**形态**，不是语义；语义最终靠人工评审（见 ERROR-CODES.md §8 验收清单）。
-// 但形态错了，语义基本也错：一个 404 用在「不支持的端点」上，宿主就会去换模型。
+// 2026-12-17 第二轮打磨重写：旧版在「0 个 errorResponse」时 R1 恒过、把 loader 里的
+// 裸 throw 记成 ok:true，是假绿灯。现在：
+//   R1  每个 errorResponse 必须显式带 code 参数；全仓 0 个 errorResponse 直接失败；
+//       任何 new Response 带 status 404/401 却不含 code 也失败；
+//   R2  code 字面量必须在词表内；
+//   R3  loader / loader.fetch 可达路径里的裸 throw new Error 判失败；
+//   R4  404 不许用在「不支持的端点」；
+//   R5  401 必须带 X-Magpie-Sign-In（expired / kept）或 signIn 标记；
+//   R6  流式错误帧必须带 status；
+//   R7  message 不许是空泛措辞；
+//   R8  超时类不许落 502；
+//   R9  词表里每个 code 至少有一条测试提到。
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +37,7 @@ const CODES = new Set([
 
 const MODELISH = /模型|model|ModelNotFound|reasoning|embedding/i;
 const ENDPOINTISH = /端点|endpoint|不支持|unsupported|not_found|Not Found/i;
+const VAGUE_MESSAGE = /(?:message|error)\s*:\s*["'`](?:服务异常|AI服务异常|未知错误|出错了)["'`]/;
 
 function fail(msg) {
   console.error(msg);
@@ -51,8 +62,10 @@ function targets(dir) {
   return out;
 }
 
-// 从左括号位置找到配对的右括号（跳过字符串）
-function matchParen(src, openIdx) {
+// 从开括号找到配对的闭括号（跳过字符串与注释）
+function matchBalanced(src, openIdx) {
+  const open = src[openIdx];
+  const close = open === "(" ? ")" : open === "{" ? "}" : "]";
   let depth = 0;
   let quote = "";
   for (let i = openIdx; i < src.length; i += 1) {
@@ -62,9 +75,21 @@ function matchParen(src, openIdx) {
       if (c === quote) quote = "";
       continue;
     }
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i);
+      if (nl < 0) return -1;
+      i = nl;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 1;
+      continue;
+    }
     if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
-    if (c === "(" || c === "{" || c === "[") depth += 1;
-    else if (c === ")" || c === "}" || c === "]") {
+    if (c === open) depth += 1;
+    else if (c === close) {
       depth -= 1;
       if (depth === 0) return i;
     }
@@ -101,71 +126,95 @@ function lineOf(src, idx) {
   return src.slice(0, idx).split("\n").length;
 }
 
-function lineText(src, lineNo) {
-  return (src.split("\n")[lineNo - 1] || "").trim();
-}
-
-function nearestFn(src, idx) {
-  const before = src.slice(0, idx);
-  const hits = [...before.matchAll(/(?:async\s+)?function\s+([A-Za-z0-9_$]+)|(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\(/g)];
-  const last = hits[hits.length - 1];
-  return last ? (last[1] || last[2]) : "(顶层)";
-}
-
-// 注释里的 404 / code 字样不算（「user/info 等全是 404」这种说明性文字）
 function isCommentLine(src, idx) {
   const start = src.lastIndexOf("\n", idx) + 1;
   const line = src.slice(start, src.indexOf("\n", idx) === -1 ? src.length : src.indexOf("\n", idx)).trim();
   return line.startsWith("//") || line.startsWith("*") || line.startsWith("/*");
 }
 
+function isDefinition(src, idx) {
+  return /function\s+$/.test(src.slice(Math.max(0, idx - 40), idx));
+}
+
+/** loader / loader.fetch 可达的代码块范围（大括号配对）。 */
+function loaderRanges(src) {
+  const ranges = [];
+  for (const m of src.matchAll(/\b(?:async\s+)?loader\s*\([^)]*\)\s*\{/g)) {
+    const open = m.index + m[0].length - 1;
+    const close = matchBalanced(src, open);
+    if (close > open) ranges.push([open, close]);
+  }
+  return ranges;
+}
+
 function checkFile(file, src) {
   const results = [];
   const rel = path.basename(file);
 
-  // ── R1 / R2：errorResponse 的 code 参数 ─────────────────────────────
-  const calls = [...src.matchAll(/\berrorResponse\s*\(/g)];
-  let literalCodes = 0;
-  for (const m of calls) {
+  // ── R1 / R2 / R4 / R5：errorResponse 调用 ───────────────────────────
+  let callCount = 0;
+  let r1Bad = 0;
+  for (const m of src.matchAll(/\berrorResponse\s*\(/g)) {
+    if (isCommentLine(src, m.index) || isDefinition(src, m.index)) continue;
     const open = m.index + m[0].length - 1;
-    const close = matchParen(src, open);
+    const close = matchBalanced(src, open);
     if (close < 0) continue;
+    callCount += 1;
     const args = splitArgs(src, open, close);
     const ln = lineOf(src, m.index);
+    const whole = src.slice(m.index, close + 1);
     if (args.length < 3) {
+      r1Bad += 1;
       results.push({
         rule: "R1", ok: false, file: rel, line: ln,
-        message: `errorResponse 没有显式 code 参数（默认落 upstream_error）`,
+        message: "errorResponse 没有显式 code 参数（签名应为 status, code, message[, headers]）",
       });
-      continue;
-    }
-    const codeArg = args[2];
-    const lit = codeArg.match(/^["'`]([a-z0-9_]+)["'`]$/);
-    if (lit) {
-      literalCodes += 1;
-      if (!CODES.has(lit[1])) {
+    } else {
+      const codeArg = args[1].trim();
+      const lit = codeArg.match(/^["'`]([a-z0-9_]+)["'`]$/);
+      if (lit && !CODES.has(lit[1])) {
         results.push({
           rule: "R2", ok: false, file: rel, line: ln,
           message: `code "${lit[1]}" 不在词表里`,
         });
       }
-    }
-    // ── R4：只有「错误出口上的 404」才检查 ──────────────────────────
-    // 本地回调服务器 reply(404) 之类不是 magpie 的 chat 通道，不在此列。
-    const whole = args.join(" ");
-    const ctx = src.split("\n").slice(ln - 2, ln + 2).join(" ");
-    if (/\b404\b/.test(whole) && ENDPOINTISH.test(ctx) && !MODELISH.test(ctx)) {
-      results.push({
-        rule: "R4", ok: false, file: rel, line: ln,
-        message: `404 用在「不支持的端点」上 —— 会被宿主当成模型不存在，应改为 501 + not_implemented`,
-      });
+      if (args[0].trim() === "401") {
+        if (!/X-Magpie-Sign-In/.test(whole) || !/(expired|kept)/.test(whole)) {
+          results.push({
+            rule: "R5", ok: false, file: rel, line: ln,
+            message: "401 errorResponse 缺 X-Magpie-Sign-In（expired 或 kept）",
+          });
+        }
+      }
+      const ctx = src.split("\n").slice(ln - 2, ln + 2).join(" ");
+      if (/\b404\b/.test(whole) && ENDPOINTISH.test(ctx) && !MODELISH.test(ctx)) {
+        results.push({
+          rule: "R4", ok: false, file: rel, line: ln,
+          message: "404 用在「不支持的端点」上 —— 会被宿主当成模型不存在，应改为 501 + not_implemented",
+        });
+      }
     }
   }
-  if (calls.length && literalCodes >= 0) {
-    results.push({ rule: "R1", ok: true, file: rel, line: 0, message: `errorResponse 调用 ${calls.length} 处，均带 code 参数` });
+  if (callCount > 0 && r1Bad === 0) {
+    results.push({ rule: "R1", ok: true, file: rel, line: 0, message: `errorResponse 调用 ${callCount} 处，均带显式 code 参数` });
   }
 
-  // ── R2：其它形态的 code 字面量（跳过注释）───────────────────────
+  // ── R1b：new Response 带 404 / 401 却没有任何 code ──────────────────
+  for (const m of src.matchAll(/\bnew\s+Response\s*\(/g)) {
+    if (isCommentLine(src, m.index)) continue;
+    const open = m.index + m[0].length - 1;
+    const close = matchBalanced(src, open);
+    if (close < 0) continue;
+    const whole = src.slice(m.index, close + 1);
+    if (!/\bstatus\s*:\s*(?:404|401)\b/.test(whole)) continue;
+    if (/["']code["']\s*:|\bmodel_not_found\b|\bsession_expired\b|\bsign_in_required\b/.test(whole)) continue;
+    results.push({
+      rule: "R1", ok: false, file: rel, line: lineOf(src, m.index),
+      message: "new Response 返回 404/401 却缺 code —— 宿主拿不到稳定错误码",
+    });
+  }
+
+  // ── R2：其它形态的 code 字面量（跳过注释）───────────────────────────
   for (const m of src.matchAll(/\bcode\s*:\s*["'`]([a-z0-9_]+)["'`]/g)) {
     if (isCommentLine(src, m.index)) continue;
     if (!CODES.has(m[1])) {
@@ -176,15 +225,55 @@ function checkFile(file, src) {
     }
   }
 
+  // ── R3：loader / loader.fetch 可达路径禁止裸 throw new Error ─────────
+  const ranges = loaderRanges(src);
+  if (ranges.length > 0) {
+    let naked = 0;
+    for (const [start, end] of ranges) {
+      const body = src.slice(start, end + 1);
+      for (const m of body.matchAll(/throw\s+new\s+Error\s*\(/g)) {
+        naked += 1;
+        results.push({
+          rule: "R3", ok: false, file: rel, line: lineOf(src, start + m.index),
+          message: "loader / loader.fetch 路径出现裸 throw new Error —— 改用 upstreamError(message, { status, code }) 或返回 errorResponse",
+        });
+      }
+    }
+    if (naked === 0) {
+      results.push({ rule: "R3", ok: true, file: rel, line: 0, message: `loader 路径 ${ranges.length} 处，0 处裸 throw` });
+    }
+  }
+
+  // ── R5b：status: 401 的上下文要有 signIn 标记 ───────────────────────
+  for (const m of src.matchAll(/\bstatus\s*:\s*401\b/g)) {
+    if (isCommentLine(src, m.index)) continue;
+    const window = src.slice(Math.max(0, m.index - 120), m.index + 320);
+    if (!/\bcode\b/.test(window)) continue;
+    if (/X-Magpie-Sign-In|signIn\s*:\s*["'](?:expired|kept)["']/.test(window)) continue;
+    results.push({
+      rule: "R5", ok: false, file: rel, line: lineOf(src, m.index),
+      message: "status 401 缺 X-Magpie-Sign-In 或 signIn 标记",
+    });
+  }
+
   // ── R6：SSE 错误帧必须带 status ────────────────────────────────────
   for (const m of src.matchAll(/type\s*:\s*["'`]upstream_error["'`]/g)) {
     const window = src.slice(m.index, m.index + 260);
     if (!/\bstatus\b/.test(window)) {
       results.push({
         rule: "R6", ok: false, file: rel, line: lineOf(src, m.index),
-        message: `流式错误帧缺 status 字段（宿主拿不到判据）`,
+        message: "流式错误帧缺 status 字段（宿主拿不到判据）",
       });
     }
+  }
+
+  // ── R7：空泛 message ────────────────────────────────────────────────
+  for (const m of src.matchAll(new RegExp(VAGUE_MESSAGE.source, "g"))) {
+    if (isCommentLine(src, m.index)) continue;
+    results.push({
+      rule: "R7", ok: false, file: rel, line: lineOf(src, m.index),
+      message: "message 是空泛措辞（必须保留上游原文 + 中文说明）",
+    });
   }
 
   // ── R8：超时类不许落 502 ───────────────────────────────────────────
@@ -194,19 +283,9 @@ function checkFile(file, src) {
     if (/\b502\b/.test(ctx)) {
       results.push({
         rule: "R8", ok: false, file: rel, line: ln,
-        message: `超时类错误落到 502 —— 应落 503/504（可重试）`,
+        message: "超时类错误落到 502 —— 应落 503/504（可重试）",
       });
     }
-  }
-
-  // ── R3 提示：裸 throw new Error 的分布 ─────────────────────────────
-  const naked = [...src.matchAll(/throw\s+new\s+Error\s*\(/g)];
-  if (naked.length) {
-    const fns = [...new Set(naked.map((m) => nearestFn(src, m.index)))];
-    results.push({
-      rule: "R3", ok: true, file: rel, line: 0,
-      message: `裸 throw new Error ${naked.length} 处，分布在：${fns.slice(0, 8).join("、")}${fns.length > 8 ? "…" : ""}（逐个确认是否进聊天通道；进了就必须包成 upstreamError(msg, status)）`,
-    });
   }
 
   return results;
@@ -218,7 +297,45 @@ export function scanErrorCodes(dir) {
   const files = targets(dir);
   if (!files.length) return [];
   const all = [];
-  for (const file of files) all.push(...checkFile(file, fs.readFileSync(file, "utf8")));
+  let totalCalls = 0;
+  for (const file of files) {
+    const src = fs.readFileSync(file, "utf8");
+    for (const m of src.matchAll(/\berrorResponse\s*\(/g)) {
+      if (isCommentLine(src, m.index) || isDefinition(src, m.index)) continue;
+      totalCalls += 1;
+    }
+    all.push(...checkFile(file, src));
+  }
+  if (totalCalls === 0) {
+    all.push({
+      rule: "R1", ok: false, file: "(all)", line: 0,
+      message: "扫描不到任何 errorResponse 调用 —— R1 不能恒过（错误出口必须统一走 errorResponse）",
+    });
+  }
+  // ── R9：词表里每个 code 至少有一条测试提到 ──────────────────────────
+  const testsDir = path.join(dir, "tests");
+  if (fs.existsSync(testsDir)) {
+    let testText = "";
+    const walkTests = (d) => {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, entry.name);
+        if (entry.isDirectory()) walkTests(p);
+        else if (/\.(mjs|js)$/.test(entry.name)) testText += `\n${fs.readFileSync(p, "utf8")}`;
+      }
+    };
+    walkTests(testsDir);
+    const missing = [...CODES].filter((code) => !testText.includes(code));
+    if (missing.length > 0) {
+      all.push({
+        rule: "R9", ok: false, file: "tests", line: 0,
+        message: `词表里这些 code 没有任何测试提到：${missing.join(", ")}`,
+      });
+    } else {
+      all.push({ rule: "R9", ok: true, file: "tests", line: 0, message: `词表 ${CODES.size} 个 code 都有测试提到` });
+    }
+  } else {
+    all.push({ rule: "R9", ok: false, file: "tests", line: 0, message: "没有 tests 目录，无法确认每个 code 有测试" });
+  }
   return all;
 }
 

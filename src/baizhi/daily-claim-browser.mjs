@@ -256,6 +256,7 @@ async function clickAt(send, ws, nextId, sleep, x, y) {
  * @param {string} o.cookie
  * @param {object} o.site
  * @param {Function} o.fetchImpl
+ * @param {boolean} [o.captchaSolve] 是否允许识图代解（默认 false：如实报 captcha）
  * @returns {Promise<{kind:"claimed"|"captcha"|"failed", credit?:number, message?:string}>}
  */
 export async function solveCaptchaInPage(handle, {
@@ -272,7 +273,9 @@ export async function solveCaptchaInPage(handle, {
   site,
   fetchImpl = fetch,
   walletBefore,
+  captchaSolve = false,
 } = {}) {
+  if (captchaSolve !== true) return { kind: "captcha", message: CAPTCHA_MESSAGE }
   const runSolve = solve ?? ((options) => solveCaptchaWithVision(options))
   const beforeTemporary = Number(walletBefore?.temporary ?? 0)
   /** 解不了时的统一出口：不冒充成功，也不说成「插件坏了」。 */
@@ -428,6 +431,7 @@ export async function cleanupControlledBrowser(handle, { send = cdpSend, nextId,
  * @param {Function} [options.sleep]
  * @param {Function} [options.now]
  * @param {string} [options.consoleUrl]
+ * @param {boolean} [options.captchaSolve] 是否允许识图代解点选验证码（默认 false）
  * @returns {Promise<{kind:"claimed"|"already-claimed"|"captcha"|"failed", credit?:number, message?:string, candidates?:object[]}>}
  */
 export async function claimDailyCreditInBrowser({
@@ -444,6 +448,7 @@ export async function claimDailyCreditInBrowser({
   consoleUrl = DAILY_CLAIM_CONSOLE_URL,
   solve,
   maxRounds = CAPTCHA_MAX_ROUNDS,
+  captchaSolve = false,
 } = {}) {
   const pairs = cookiePairs(credential?.session_cookie)
   if (pairs.length === 0) {
@@ -601,11 +606,13 @@ export async function claimDailyCreditInBrowser({
         (Array.isArray(captcha.dialogs) && captcha.dialogs.some((text) => CAPTCHA_TEXT_RX.test(text)))
         || (Number(captcha.bigImages) >= 1 && /验证/.test(String(captcha.body ?? "")))
       )) {
-        // 风控弹了点选验证码：能自动过就过，过不了就如实说「去控制台手动领」，
-        // 绝不把「点了但没领到」记成成功。
+        // 风控弹了点选验证码：默认**不代解**，如实返回 captcha 让用户去控制台手动领；
+        // 只有显式开启 captcha_solve 才走识图 + 真实点击，且解不了仍如实报 captcha。
+        if (captchaSolve !== true) return { kind: "captcha", message: CAPTCHA_MESSAGE }
         return await solveCaptchaInPage(handle, {
           send, nextId, sleep, now, deadline, remaining, solve, maxRounds,
           readWallet, cookie, site, fetchImpl, walletBefore: walletBefore.wallet,
+          captchaSolve,
         })
       }
       await sleep(600)

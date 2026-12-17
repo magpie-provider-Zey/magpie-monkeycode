@@ -1,6 +1,8 @@
 // 单测不许读开发机上的真实账号缓存（可能是「探测后全不可用 ⇒ 空表」）。
 process.env.MAGPIE_MONKEYCODE_CACHE_DIR = "C:\__magpie_test_cache__"
 process.env.MAGPIE_PLUGIN_DISABLE_BROWSER = "1"
+// 自动签到默认关闭（安全默认）；这个文件的既有用例锁的是开启后的领取链行为。
+process.env.MAGPIE_BAIZHI_AUTO_CHECKIN = "1"
 const TEST_HOME = "C:\\__magpie_test_home__"
 process.env.USERPROFILE = TEST_HOME
 process.env.HOME = TEST_HOME

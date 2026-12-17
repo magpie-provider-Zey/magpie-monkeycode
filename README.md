@@ -17,11 +17,14 @@
 - **登录面按站点收敛** —— 国内站统一走百智云 SSO 复用凭证；百智云只保留「从本机客户端导入」和「浏览器登录」；国际版保留它自己的四条入口（见下「登录」）
 - **百智云登录即自动开通国内站** —— 本机导入或浏览器登录成功后，后台用同一份会话开通国内站账号并写进 magpie；
   不阻塞百智云登录，失败也不影响它（自动开通是顺手做的事）
-- **网关请求签名** —— MonkeyCode 的网关要求每个请求带 `X-OhMyAgent-Signature`；插件改过请求体（补 system、钳 max_tokens）之后会重新算签名
+- **网关请求签名** —— MonkeyCode 的网关要求每个请求带 `X-OhMyAgent-Signature`；插件把模型 id 换回平台原值、补 system / instructions 之后，按最终 body 重算签名
+- **响应回声与 SSE 规范化** —— 2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId / 已知假标签）改回请求的 magpie 模型 id，未知值一律透传；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 补齐、Anthropic 通道不误补；`reasoning_content` 与 `reasoning` 双写
+- **错误分类与请求韧性** —— 401 带 `X-Magpie-Sign-In: expired`，402 额度（kept），403 拆签名 / 风控 / 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次、`Retry-After` 超过上限不空等；响应头超时 60s、SSE 空闲超时 300s（不再有 300s 整条流硬墙钟），错误文本统一脱敏
+- **自动任务默认关闭** —— 三站自动签到、百智云浏览器自动领积分、百智云点选验证码代解都默认关闭；关闭时 `checkin` 返回 `inactive` 且零请求
 - **额度与积分如实显示** —— 每日额度（计费 token）、订阅档位（Basic / Pro / Ultra）、积分余额各一条读数；查不到的显示未知，不编造
 - **额度用完后默认走积分** —— 官方前端的账号级开关「额度耗尽后消耗积分」默认是开的；目录里每条模型的贵不贵看名字旁的倍率徽章（见「模型」）
 - **「基础用户没有日额度」如实说** —— 平台自 2026-11-11 起取消基础用户的每日赠送额度（[官方公告](https://monkeycode.docs.baizhi.cloud/node/01a012e5-d949-76db-96d0-b9cf63283026)）：这类账号的「每日额度」那条写「平台未发放」，计费全部走积分；专业版 / 期间版仍有额度，那条照常给占比
-- **每日签到** —— MonkeyCode 两站支持：自动解开厂商的 PoW 验证题后签到，今天签过就不发写请求
+- **每日签到（默认关闭）** —— MonkeyCode 两站解开厂商 PoW 验证题后签到，今天签过就不发写请求；可在插件选项开启
 - **多账号按序兜底** —— 勾几个账号就排几个号，前一个额度用完自动换下一个
 - **模型目录跟随平台** —— 登录后跟随平台上下架；接口抖动时退回上次快照，不会把列表清空
 
@@ -129,61 +132,127 @@
 **DeepSeek / GLM / Kimi / Qwen / MiniMax** —— 登录后跟随平台目录上下架；目录还没拉到时用内置快照兜底，不写死模型数量。
 
 **名字只说「这是什么模型」，贵不贵看 magpie 的倍率徽章**：0.2.52 起模型名里不再带
-`· 每日额度` / `· 积分` 这类后缀，卡片上显示的就是 `DeepSeek-V4.1-Flash`、`GLM-5.3-Flash`
+`· 每日额度` / `· 积分` 这类后缀，卡片上显示的就是 `DeepSeek V4.1 Flash 1214`、`GLM-5.3-Flash`
 这样的纯模型名，名字旁边一个 `1.0×` / `4.0×` 的倍率徽章说明这条多贵
 （倍率 = 平台下发的每百万 token 积分单价 ÷ 200，200 就是 `1.0×` 的基准档）。
 早先那套后缀在基础账号上自相矛盾：平台自 2026-11-11 起不再给基础用户发放每日赠送额度，名字却写着「每日额度」。
 
+- **2026-12-17 指纹对齐**：模型实验室 12-17 统一指纹判定 MonkeyCode 国内站 / 国际站
+  `deepseek-flash` 均为 **1214**（99.6% / 96.8%），显示名覆盖同步为 `DeepSeek V4.1 Flash 1214`；模型 id 不动
 - **档位前缀不进名字，但它决定权限**：平台把同一个模型按 `monkeycode-basic/…`、`monkeycode-pro/…`、
   `monkeycode-ultra/…` 各列一条。超出你账号档位的条目默认不进列表（basic 调 pro / ultra 前缀会被上游 403）；
-  要看全量设 `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1`，那些条目的名字后会标「需 Pro 档」
+  要看全量设 `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1`，那些条目的名字后标「需 Pro 档」
 - **有日额度时（专业版 / 期间版），额度用完之后还是这条模型继续扣积分** —— 不会"跳到另一条模型"上。
   账号级开关「额度耗尽后消耗积分」默认就是开的（可在网页控制台关掉）。基础用户一律按积分计费，
   实际有没有日额度看卡片上「每日额度」那一条，它写「平台未发放」就是没有
 - **每日额度与积分是同一个账号的两条读数**，不是三个独立额度池：三档的差别是**能调哪些模型**，额度只有一个当日读数
 - **积分孪生默认隐藏**：同一个模型如果既有档位条目又有积分条目，列表里只留档位那条（它额度用完会自动转积分，能力是超集）。
   怀疑两档其实不是同一权重时，设 `MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1` 让两条都出来
-- **上下文窗口只声明有实测证据的**：DeepSeek 系 1,048,576（服务端 400 原文）；没证据的（如 `glm-5`）不声明 ——
-  这个字段会被 agent 拿去算压缩阈值，谎报比缺一条更糟
-- 思考档位不编：厂商没有下发「每个模型支持哪些思考档位」的元数据，插件就不声明
+- **上下文窗口只声明有实测证据的**：只有实测过 1M 的 deepseek flash 系列报 1,048,576；其余模型照平台 `context_limit`，
+  平台没给时查 magpie 模型库，查不到报 0，不编造。这个字段会被 agent 拿去算压缩阈值，谎报比缺一条更糟
+- **能力字段读平台值**：`thinking_enabled` → `capabilities.reasoning`；`toolcall` 默认 true（2026-12-09 实测全部可调模型支持工具）；
+  平台没下发思考档位时 `variants` 保持空，不编造
+- **无缓存兜底快照只有两条**（`deepseek-flash` / `deepseek-v4-flash`，带平台 apiId）：`glm-5` 与 `deepseek-v4-pro` 在 12-15 审计判 absent 已移出
+
+### 模型表（代表条目）
+
+| 供应商 | 模型 id | 显示名 | 上游 apiId | 上下文 |
+|---|---|---|---|---|
+| `monkeycode` / `monkeycodeintl` | `deepseek-flash` | DeepSeek V4.1 Flash 1214 | `monkeycode-basic/deepseek-flash`（兜底） | 1,048,576 |
+| `monkeycode` / `monkeycodeintl` | `deepseek-v4-flash` | DeepSeek-V4-Flash | `monkeycode-basic/deepseek-v4-flash`（兜底） | 1,048,576 |
+| `baizhi` | `deepseek-v4-pro` / `deepseek-v4-flash` / `deepseek-flash` / `deepseek-v4-flash-vision-exp` | 本地已知表名 | 同名 | 1,048,576 |
+
+> 真实目录以平台下发为准（登录后缓存）；上表只列兜底快照与已知能力代表条目。
+
+### 文件对照
+
+| 文件 | 职责 |
+|---|---|
+| `index.mjs` | 三个插件函数入口（monkeycode / monkeycodeintl / baizhi） |
+| `src/sites.mjs` | 双区站点常量 + MonkeyCode 兜底快照（带 apiId） |
+| `src/monkeycode/runtime.mjs` | MonkeyCode 钩子装配：目录、loader、usage、checkin、登录方式 |
+| `src/monkeycode/catalog.mjs` | 目录条目、显示名、1M 策略、缓存（原子写 / last-good / 账号隔离 / single-flight） |
+| `src/monkeycode/error-map.mjs` | 错误分类（401/402/403/404/429/5xx）、`errorResponse`、`upstreamError` |
+| `src/monkeycode/response-echo.mjs` | JSON/SSE 回声改写、逐行 SSE、`[DONE]` 补齐、reasoning 双写、空闲超时 |
+| `src/monkeycode/request-gate.mjs` | 响应头超时、输出前一次重试、Retry-After 解析与上限 |
+| `src/monkeycode/credits.mjs` / `signing.mjs` | 平台接口（额度/签到）与网关签名原语 |
+| `src/monkeycode/provision.mjs` / `sso-import.mjs` | 百智云登录后自动开通国内站、账号库读写 |
+| `src/baizhi/runtime.mjs` | 百智云钩子装配与安全默认选项 |
+| `src/baizhi/credits.mjs` / `daily-claim-browser.mjs` / `captcha-solve.mjs` | 积分余额、每日领取（默认关闭）、点选验证码（默认关闭） |
+| `src/options.mjs` | 插件选项声明与读取（`auto_checkin` / `auto_browser_claim` / `captcha_solve`，默认 false） |
+| `src/redact.mjs` | 错误文本 / 摘要统一脱敏 |
+| `src/vision-clock.mjs` | 识图判角度；网关只走 127.0.0.1:3426 shim |
+| `scripts/check-error-codes.mjs` | 错误码门禁（R1–R9） |
+| `scripts/doctor.mjs` / `scripts/probe-live.mjs` | 只读自检 / 经 3426 的最小 live 探测 |
+| `scripts/check-ua.mjs` / `check.mjs` | 出站 UA 与插件规定检查 |
+
+### 已知限制
+
+- 自动签到 / 浏览器自动领积分 / 点选验证码代解默认关闭；不开时 `checkin` 只返回 `inactive`，不发任何请求
+- 百智云点选验证码只在显式开启 `captcha_solve` 时交给 magpie 识图模型；识图判错会换图重试有限轮，仍失败如实报 `captcha`
+- 目录缓存 TTL 6 小时；刷新失败保留旧缓存与 `last-good` 副本，不把列表清空
+- 响应 model 回声只改写本次请求的已知值（apiId / 平台原值 / 已知假标签）；未知值透传，真实换模型仍会暴露
+- 长流按 SSE 空闲超时（默认 300s，有新字节即重置）判定，不再有整条流的 300s 硬墙钟
+- 日志/错误文本会脱敏，但不会主动上传任何内容
+
+### 插件选项
+
+| 选项 | 作用 | 默认 |
+|---|---|---|
+| `invite_preferred` | 首选账号作为邀请源（国内站 / 百智云） | 关 |
+| `auto_checkin` | 自动签到（三站） | 关 |
+| `auto_browser_claim` | 百智云用无头浏览器领取每日积分 | 关 |
+| `captcha_solve` | 百智云自动点选图片验证码（识图模型 + 真实点击） | 关 |
+
+环境变量可覆盖（`MAGPIE_MONKEYCODE_AUTO_CHECKIN=1` / `MAGPIE_BAIZHI_AUTO_CHECKIN=1` /
+`MAGPIE_BAIZHI_BROWSER_CLAIM=1` / `MAGPIE_BAIZHI_CAPTCHA_SOLVE=1`），显式 `0` 压过选项。
 
 ### 六个环境变量（调目录用的，平时不用设）
 
 | 变量 | 说明 |
 |---|---|
-| `MAGPIE_MONKEYCODE_CACHE_DIR` | 模型目录缓存的**目录**（文件名固定为 `monkeycode-models-<provider>.json`）。默认 `~/.cache/magpie`；改它是为了让单测不碰开发机上的真实缓存，或把多套 magpie 配置分开 |
-| `MAGPIE_MONKEYCODE_CONTEXT_FLOOR` | 上下文窗口的**下限**（只抬不压）。默认就按 1,048,576 报 —— 平台自己报的 `context_limit` 是软配置（2026-11-04 实测标 200K、实际 240K / 500K 的请求都是 200）；这一条只作用于走 `/v1/messages` 的那批模型，Responses 那批照平台值。设一个更大的数会把下限继续抬高，设小了没有效果（不会压到 1M 以下）。想让 agent 更晚才压缩历史时用它 |
-| `MAGPIE_MONKEYCODE_PROBE` | 刷新目录时**逐条探一次网关**。默认开：每条发一次 1 token 的最小请求，网关回「模型不存在或无权访问」的直接不进列表。设 `0` 关掉这一步，只按平台清单列 —— 省请求，但平台列了却没上架的条目也会出现在列表里 |
-| `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS` | 默认只列**当前档位能调**的条目，档位不够的（点了会被上游 403）不进列表。设 `1` 连 pro / ultra 条目一起列，那些条目名字后标「需 Pro 档」 |
-| `MAGPIE_MONKEYCODE_HIDE_UNLISTED` | 平台标了 `is_hidden`（未上架）的条目**默认照列**，因为 2026-12-09 实测这些条目照样能调。设 `1` 把它们隐藏掉 |
-| `MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS` | 同一个模型既有「档位条目」又有「无前缀的积分条目」时，默认只留档位那条。设 `1` 两条都显示 |
+| `MAGPIE_MONKEYCODE_CACHE_DIR` | 模型目录缓存的**目录**（文件名 `monkeycode-models-<provider>.json`，按账号另有 `__<hash>` 文件）。默认 `~/.cache/magpie` |
+| `MAGPIE_MONKEYCODE_CONTEXT_FLOOR` | 1M 上下文窗口的**下限**（只抬不压），只作用于实测 1M 的 deepseek flash 系列；其余模型照平台值或模型库查表 |
+| `MAGPIE_MONKEYCODE_PROBE` | 刷新目录时**逐条探一次网关**。默认开：只把 `absent` 剔出列表；设 `0` 关掉 |
+| `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS` | 默认只列当前档位能调的条目；设 `1` 连 pro / ultra 条目一起列并标「需 Pro 档」 |
+| `MAGPIE_MONKEYCODE_HIDE_UNLISTED` | 平台标 `is_hidden` 的条目默认照列；设 `1` 隐藏 |
+| `MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS` | 同模型档位条目与积分条目默认只留档位那条；设 `1` 两条都显示 |
 
-另有一个 `MAGPIE_MONKEYCODE_TIER_FILTER=1`：把「刷新目录时先按档位收窄一份再落盘」这一步开回来（0.2.51 之前的默认行为），主要给离线单测用，平时不用设。
+请求韧性相关（都有保守默认，一般不用设）：`MAGPIE_MONKEYCODE_HEADER_TIMEOUT_MS`（默认 60000）、
+`MAGPIE_MONKEYCODE_SSE_IDLE_TIMEOUT_MS`（默认 300000）、`MAGPIE_MONKEYCODE_RETRY_AFTER_CAP_MS`（默认 10000）。
+另有一个 `MAGPIE_MONKEYCODE_TIER_FILTER=1`：把「刷新目录时先按档位收窄一份再落盘」这一步开回来（离线单测用）。
 
 
-| 供应商 | 代表模型 | 备注 |
-|---|---|---|
-| `monkeycode` | `DeepSeek-V4.1-Flash`（上游 id `deepseek-flash`）/ `GLM-5.3-Flash` —— 档位条目前的模型 | 档位条目按订阅权限放开；basic 调 pro/ultra 前缀会被上游 403 |
-| `monkeycode` | `DeepSeek-V4-Flash`（上游 id `deepseek-v4-flash`）/ `GLM-5` —— 无档位前缀的积分条目 | 按积分计费；和某个档位条目是同一个模型时默认被隐藏（见上「积分孪生」） |
-| `baizhi` | `deepseek-v4-pro`、`deepseek-v4-flash` | 按量扣积分，1,048,576 上下文 |
-| `baizhi` | `glm-5` / `kimi-k2.6` / `qwen3.5-plus` 等 | 未知能力的模型照常列出，但不声明窗口 / 图片 |
-
-> 只列各家的最新与热门。模型目录随时上下架，全表抄进 README 一个月就过期；
+> 完整代表模型见上文「模型表」。模型目录随时上下架，全表抄进 README 一个月就过期；
 > 装好以后 `magpie plugin list` 拿到的才是真实的全部。
 
 ---
 
 ## 签到
 
-**三个供应商都有每日签到**，由 magpie 按账号自动调用，不需要手动点：
+**三个供应商都有每日签到，但默认关闭**（安全默认）：
 
-- **MonkeyCode 两站**：解开厂商的 PoW 验证题后自动完成。
-- **百智云**：对应控制台的「每日领积分 +100」。插件先读钱包的 `daily_temporary_credit_claimed`，
-  已领取就**一个写请求都不发**；未领取才解同一套 PoW 验证题并 `POST /api/v1/user/wallet/daily-temporary-credit`。
-  到账金额只认领取前后「每日积分」的正差额，不硬编码 100。
+- 关闭时宿主调用 `checkin` 直接返回 `{ outcome: "inactive" }`，**不发任何请求**；
+- 需要时在插件选项开启 `auto_checkin`（或设 `MAGPIE_MONKEYCODE_AUTO_CHECKIN=1` / `MAGPIE_BAIZHI_AUTO_CHECKIN=1`）。
+- **MonkeyCode 两站**：解开厂商的 PoW 验证题后完成；同账号并发只跑一条链（single-flight）。
+- **百智云**：对应控制台的「每日领积分 +100」。默认只走 HTTP 领取链（先读钱包，已领取就零写请求）；
+  开启 `auto_browser_claim` 才会用无头 Chromium 跑官方控制台；即便开了浏览器路径，
+  遇到点选图片验证码默认也**不代解**（如实返回 `captcha`），只有显式开启 `captcha_solve` 才交给识图模型。
 
 幂等：今天领过就只读一次钱包；并发调用按账号单飞，不会重复领取。签到失败不影响推理 ——
 额度照常可用，只是当天没拿到奖励。百智云每日积分仍在**北京时间零点**过期。
+
+---
+
+## 自检与探测
+
+```bash
+node scripts/doctor.mjs          # 只读：入口加载、目录缓存、凭据形状（不打印值）、错误码门禁、3426 可达
+node scripts/probe-live.mjs      # 经 3426 shim 发一次 max_tokens=1；校验响应 model 回声与 x-magpie-model 头
+node scripts/probe-vision.mjs    # 识图能力探针，默认也走 3426（MAGPIE_GATEWAY 可覆盖）
+```
+
+全部只读、只打本机 3426 shim（禁止直连 3425），不读凭据原文、不发外部请求。
 
 ---
 

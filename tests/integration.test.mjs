@@ -73,7 +73,11 @@ test("端到端：真实 HTTP、签名对得上、响应原样交回", async () 
 
     assert.equal(seen.length, 1)
     assert.equal(seen[0].url, "/v1/messages")
-    assert.equal(seen[0].body, body, "body 必须原样转发")
+    // 兜底快照带 apiId：deepseek-flash 会被换回平台原值；system/messages 原样保留。
+    const sent = JSON.parse(seen[0].body)
+    assert.equal(sent.model, "monkeycode-basic/deepseek-flash")
+    assert.equal(sent.system, prompt)
+    assert.deepEqual(sent.messages, [{ role: "user", content: "hi" }])
     assert.equal(seen[0].headers["x-api-key"], "oma_test_key_000000000000000000000")
     assert.equal(seen[0].headers["anthropic-version"], "2023-06-01")
     assert.ok(seen[0].headers["x-ohmyagent-signature"].startsWith("v1="))

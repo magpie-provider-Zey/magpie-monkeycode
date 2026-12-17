@@ -69,17 +69,15 @@ export function readVisionModel() {
 /**
  * magpie 自己的网关端口。
  *
- * 默认 3425（本机实测 `magpie-windows-amd64.exe` 就监听这个）。
- * 用户能通过 `magpie web --addr host:port` / `magpie serve` 改，所以：
- *   · 环境变量优先（万一 magpie 把它传进插件进程）
- *   · 否则按常见端口列表逐个试 —— **只看谁能以 200 回 /v1/models**
+ * 本项目的规则是 Code/Desktop → 3426 shim → 3425，**禁止直连 3425**；所以候选只留
+ * 3426（shim），环境变量 `MAGPIE_GATEWAY_PORT` / `MAGPIE_PORT` 可覆盖（只接受本机端口）。
+ * 探针只认能以 200 回 /v1/models 的那个。
  */
 export function gatewayCandidates() {
   const fromEnv = [process.env.MAGPIE_GATEWAY_PORT, process.env.MAGPIE_PORT]
     .map((x) => Number(x))
     .filter((n) => Number.isFinite(n) && n > 0)
-  const common = [3425, 3426, 8080]
-  return [...new Set([...fromEnv, ...common])]
+  return [...new Set([...fromEnv, 3426])]
 }
 
 let cachedBase = null
@@ -231,7 +229,7 @@ export async function decideDegFromImage(imageDataUrl, { model: overrideModel } 
   if (!model) return { ok: false, reason: "no-vision-model" }
 
   const base = await resolveGatewayBase()
-  if (!base) return { ok: false, reason: "no-gateway", detail: "连不上 magpie 自己的网关（试过 3425/3426/8080）" }
+  if (!base) return { ok: false, reason: "no-gateway", detail: "连不上 magpie 自己的网关（只试 127.0.0.1:3426 shim，可用 MAGPIE_GATEWAY_PORT 覆盖）" }
 
   const img = await toPngDataUrl(imageDataUrl)
   // ⚠ **两个判官并行**：串行等两次就把延迟叠成两倍（实测单次 5～20 秒），

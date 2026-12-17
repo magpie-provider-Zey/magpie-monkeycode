@@ -3,6 +3,32 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-17 第二轮打磨
+
+**改了什么**
+
+- **响应回显与 SSE 规范化**：2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId、目录条目别名、已知假标签）改回请求的 magpie 模型 id，未知值一律透传；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 补齐、Anthropic 通道不误补；`reasoning_content` ↔ `reasoning` 双写；清掉 `content-length` / `content-encoding`；abort 取消上游 reader。
+- **错误分类与脱敏**：新增 `src/monkeycode/error-map.mjs`。401 带 `X-Magpie-Sign-In: expired` + `code=session_expired`；402 额度（`X-Magpie-Sign-In: kept`）；403 拆签名 / 风控 / 内容 / 模型权限；404 带 `code=model_not_found`；429 保留 `Retry-After` / 限流头；5xx → 503 `upstream_unavailable`；超时 504 `upstream_timeout`。loader 里的裸 `throw new Error` 改为带 status/code 的 `upstreamError`（MonkeyCode 与百智云两边）；错误文本 / 摘要统一经 `src/redact.mjs` 脱敏。
+- **错误码门禁重写**：`scripts/check-error-codes.mjs` 的 R1 不再在 0 个 `errorResponse` 时恒过；loader / loader.fetch 路径裸 throw 判失败；`new Response` 带 404/401 缺 code 判失败；补 R5/R7/R9。
+- **显示名与兜底快照**：按 12-17 指纹把 `deepseek-flash` 显示名覆盖改为 `DeepSeek V4.1 Flash 1214`（国内站 99.6% / 国际站 96.8%，模型 id 不动）；`src/sites.mjs` 兜底快照去掉已判 absent 的 `deepseek-v4-pro` / `glm-5`，只留 `deepseek-flash` / `deepseek-v4-flash` 并补 apiId（平台原值），上下文统一 1M；清理旧计费后缀注释。
+- **目录缓存**：`writeCatalog` 改 tmp + rename 原子写并保留 `.last-good` 副本（主文件损坏可回退）；按账号隔离缓存文件（同 provider 两账号 tier / verdict 不互盖）；`refreshCatalog` / `warmCatalog` 加按 provider + 账号的 single-flight；usage 的 stale 刷新移入 `usageCache.read` 的 compute。
+- **能力字段与请求韧性**：`entryOf` 读平台 `thinking_enabled` / `toolcall`（默认 true）/ `reasoning_efforts`，映射到 `capabilities.reasoning`、`capabilities.toolcall` 与 `variants`；去掉 `AbortSignal.timeout(300_000)` 整条流硬墙钟，改为响应头超时（默认 60s）+ SSE 空闲超时（默认 300s，有新字节即重置）；只在输出前重试一次（网络错 / 429 / 5xx），`Retry-After` 超过上限（默认 10s）不空等。
+- **安全默认**：新增 `src/options.mjs`；三站 `auto_checkin`、百智云 `auto_browser_claim`、百智云 `captcha_solve` 全部默认 false；关闭时 `checkin` 返回 `inactive` 且零请求；百智云浏览器领取遇验证码默认如实报 `captcha`，不调用识图模型、不点格子；MonkeyCode 签到加同账号 single-flight；识图网关候选只保留 3426 shim（可用 `MAGPIE_GATEWAY_PORT` 覆盖）。
+- **工程**：新增 `scripts/doctor.mjs`（只读自检）与 `scripts/probe-live.mjs`（经 3426 的最小 live 探测，校验 bodyModel 回声与 x-magpie-model）；`probe-vision.mjs` / `check-intl-signin.mjs` 默认端口改 3426；README 补模型表、文件对照、插件选项、已知限制；`package.json` / `registry-entry.json` 去掉旧「每日额度 / 积分」计费标签；`docs/internals.md` 签到节同步。
+
+**怎么验证**
+
+- `node --test`：全量离线用例（新增 response-echo / error-map / request-gate / catalog-cache / security-defaults / check-error-codes 等）。
+- `node scripts/check.mjs`、`node scripts/check-error-codes.mjs .`、`node scripts/check-ua.mjs .`、`node scripts/doctor.mjs` 离线可跑。
+- 改动文件 `node --check` 全过；补丁集在干净上游副本上 `git apply --check` + `reapply.ps1` 重放通过。
+
+**未验证**
+
+- 未执行 `magpie plugin off/on`、未重启网关、未发任何真实上游请求（本轮规则禁止）；运行中的 3425 是否已加载新代码未验证。
+- 12-17 显示名按报告指纹对齐，本轮未重跑模型实验室指纹；真实流式长回答、工具调用、上游 429 `Retry-After` 实测未做（仅离线 mock）。
+- 本机既有目录缓存仍是旧逻辑写入的字段，需等下一次刷新才带上 thinking / toolcall 等新字段。
+- 新增/重写的检查脚本与 doctor 是离线自检，真机 3426 live probe 未执行。
+
 ## 0.2.55 — 2026-12-10
 
 **修：目录探测的四个边界（其中一条会把模型列表写空）**
@@ -66,9 +92,11 @@
   官方文档站全站「倍率」出现 0 次，真正的 `credit_multiplier` 只在自建版数据库里。
   拿不到价格就不写这个字段
 - **DeepSeek 补版本名**：`deepseek-flash` → `DeepSeek-V4.1-Flash`、
-  `deepseek-v4-flash` → `DeepSeek-V4-Flash`。判据是平台 model id 与 DeepSeek 官方
-  model id 一一对应（models.dev 的 deepseek 条目：`deepseek-flash` = V4.1 Flash 1017，
-  released 2026-10-17）。只对有出处的条目做覆盖
+  `deepseek-v4-flash` → `DeepSeek-V4-Flash`。显示名保持不带日期：DeepSeek 官方
+  2026-12-14 公告写明 `deepseek-flash` 别名已指向最新的 V4.1-Flash-1214（2026-10-17
+  的 1017 已不是最新口径）；而 2026-12-15 指纹实测 MonkeyCode 两站 `deepseek-flash`
+  仍是 1017（99.7% / 99.3%），MonkeyCode 托管侧是否已切 1214 待复验，不把目录名当
+  版本真相。只对有出处的条目做覆盖
 - **修 P0：越权模型不再打死整个账号**。HOOKS 第七节要求模型级错误回 404，
   但网关对越权模型回 `403 Forbidden`、对没上架的模型回 `502 模型不存在或无权访问`，
   原样透传会让 magpie 判定「登录失效」并停用**整个账号**。现在按正文分流：

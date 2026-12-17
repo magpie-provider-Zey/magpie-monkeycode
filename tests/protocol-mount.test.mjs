@@ -291,7 +291,7 @@ test("loader.fetch：目录还没拉到也把 slug 换回内置快照的上游 i
       system: "x",
       max_tokens: 16,
     })
-    assert.equal(JSON.parse(call.body).model, "deepseek-flash", "没有 apiId 的内置条目保持原名")
+    assert.equal(JSON.parse(call.body).model, "monkeycode-basic/deepseek-flash", "内置快照带 apiId：slug 换回平台原值")
   })
 })
 

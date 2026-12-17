@@ -30,6 +30,11 @@ import { readBaizhiSessions, signInWithBaizhiSession } from "../monkeycode/sso-i
 import { createInviteStore } from "../invite.mjs"
 import { createInvitePolicy, INVITE_PREFERRED_OPTION } from "../invite-policy.mjs"
 import { loginUrlWithInvite } from "../sites.mjs"
+import { AUTO_BROWSER_CLAIM_OPTION, AUTO_CHECKIN_OPTION, CAPTCHA_SOLVE_OPTION, flagEnabled } from "../options.mjs"
+import { redactText } from "../redact.mjs"
+import { errorResponse, mapUpstreamResponse, upstreamError } from "../monkeycode/error-map.mjs"
+import { rewriteResponseBody } from "../monkeycode/response-echo.mjs"
+import { fetchWithHeaderTimeout, fetchWithRetry, limitsFromEnv } from "../monkeycode/request-gate.mjs"
 import {
   claimDailyCredit, exchangeSessionForKey, fetchInviteCode, fetchProfile, fetchUsage, fetchWallet,
 } from "./credits.mjs"
@@ -147,7 +152,7 @@ async function readUsage(site, credential, fetchImpl) {
     }
   }
   const wallet = await fetchWallet(cookie, site, { fetchImpl })
-  if (!wallet.ok) return { error: wallet.error, windows: [] }
+  if (!wallet.ok) return { error: redactText(wallet.error), windows: [] }
   const usage = await fetchUsage(cookie, site, { fetchImpl }).catch(() => ({ ok: false }))
 
   const windows = []
@@ -625,7 +630,12 @@ export function makeBaizhiPlugin(site = BAIZHI) {
         icon: site.icon,
         maxConcurrency: 4,
         refreshLead: 5 * 60_000,
-        options: [{ ...INVITE_PREFERRED_OPTION }],
+        options: [
+          { ...INVITE_PREFERRED_OPTION },
+          { ...AUTO_CHECKIN_OPTION },
+          { ...AUTO_BROWSER_CLAIM_OPTION },
+          { ...CAPTCHA_SOLVE_OPTION },
+        ],
 
         /**
          * 百智云只保留**两条**登录路（2026-11-09 用户要求）：
@@ -826,7 +836,13 @@ export function makeBaizhiPlugin(site = BAIZHI) {
             async fetch(input, init) {
               const stored = await getAuth()
               const credential = credentialOf(stored)
-              if (credential === undefined) throw new Error(`${site.displayName} 未登录`)
+              if (credential === undefined) {
+                throw upstreamError(`${site.displayName} 未登录`, {
+                  status: 401,
+                  code: "sign_in_required",
+                  signIn: "expired",
+                })
+              }
 
               const request = input instanceof Request ? input : null
               const url = typeof input === "string"
@@ -848,11 +864,57 @@ export function makeBaizhiPlugin(site = BAIZHI) {
               // ⚠ 用 clone() 读文本，绝不能直接消费原 body 流。
               if (body === undefined && request) body = await request.clone().text()
 
-              return fetch(url, {
+              // 只读一份文本用于响应回声识别，不改写请求体。
+              let text
+              if (typeof body === "string") text = body
+              else if (body instanceof ArrayBuffer) text = new TextDecoder().decode(new Uint8Array(body))
+              else if (ArrayBuffer.isView(body)) text = new TextDecoder().decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength))
+              let requestedModel = ""
+              let wantsStream = false
+              if (text !== undefined) {
+                try {
+                  const parsed = JSON.parse(text)
+                  requestedModel = typeof parsed.model === "string" ? parsed.model : ""
+                  wantsStream = parsed.stream === true
+                } catch {}
+              }
+              const known = requestedModel.length > 0
+                ? (knownBaizhiModel(requestedModel)
+                  ?? (site.models ?? []).find((model) => safeModelId(model.id) === requestedModel))
+                : undefined
+              const extraEchoValues = known && known.id !== requestedModel ? [known.id] : []
+
+              const limits = limitsFromEnv()
+              const outerSignal = init?.signal ?? request?.signal ?? undefined
+              const doFetch = () => fetchWithHeaderTimeout(fetch, url, {
                 method: init?.method ?? request?.method ?? "POST",
                 headers,
                 body,
-                signal: init?.signal ?? request?.signal ?? AbortSignal.timeout(300_000),
+              }, { headerTimeoutMs: limits.headerTimeoutMs, signal: outerSignal })
+              let response
+              try {
+                response = await fetchWithRetry(doFetch, {
+                  signal: outerSignal,
+                  retryAfterCapMs: limits.retryAfterCapMs,
+                })
+              } catch (error) {
+                if (outerSignal?.aborted || error?.name === "AbortError") throw error
+                if (error?.status && error?.code) {
+                  return errorResponse(error.status, error.code, error.message, error.headers ?? {})
+                }
+                return errorResponse(502, "upstream_error", `上游请求失败：${redactText(error?.message ?? error)}`)
+              }
+
+              if (!response.ok) return await mapUpstreamResponse(response)
+              return await rewriteResponseBody(response, {
+                requestedModel,
+                sentModel: requestedModel,
+                catalogModels: [],
+                extraEchoValues,
+                needsDone: false,
+                wantsStream,
+                idleTimeoutMs: limits.idleTimeoutMs,
+                signal: outerSignal,
               })
             },
           }
@@ -867,47 +929,44 @@ export function makeBaizhiPlugin(site = BAIZHI) {
           try {
             return await usageCache.read(`${site.id}\n${key}`, () => readUsage(site, credential))
           } catch (error) {
-            return { error: String(error?.message ?? error), windows: [] }
+            return { error: redactText(error?.message ?? error), windows: [] }
           }
         },
 
         // ── ⑥ 每日积分（宿主按账号、按北京日自动调用 checkin）─────────
         async checkin(getAuth) {
+          if (!flagEnabled(ctx, site.id, "auto_checkin", "MAGPIE_BAIZHI_AUTO_CHECKIN")) {
+            return {
+              outcome: "inactive",
+              message: "自动签到默认关闭；请在插件选项开启 auto_checkin（或设环境变量 MAGPIE_BAIZHI_AUTO_CHECKIN=1）",
+            }
+          }
           let credential
           try {
             credential = credentialOf(await getAuth())
           } catch (error) {
-            return { outcome: "failed", message: `读取登录态失败：${error instanceof Error ? error.message : String(error)}` }
+            return {
+              outcome: "failed",
+              message: redactText(`读取登录态失败：${error instanceof Error ? error.message : String(error)}`),
+            }
           }
           if (credential === undefined) return { outcome: "failed", message: "未登录" }
           const identity = credential.user_id ?? credential.access_token
           const key = `${site.id}\n${identity}`
+          // 安全默认（全部关闭）：
+          //   · auto_browser_claim：无头浏览器跑官方控制台（会起 Chromium）—— 默认关，只走 HTTP；
+          //   · captcha_solve：把点选验证码交识图模型并真实点击 —— 默认关，遇 captcha 如实返回；
+          //   · MAGPIE_PLUGIN_DISABLE_BROWSER=1 仍是无窗环境的硬闸。
+          const browser = flagEnabled(ctx, site.id, "auto_browser_claim", "MAGPIE_BAIZHI_BROWSER_CLAIM")
+            && process.env.MAGPIE_PLUGIN_DISABLE_BROWSER !== "1"
+          const captchaSolve = flagEnabled(ctx, site.id, "captcha_solve", "MAGPIE_BAIZHI_CAPTCHA_SOLVE")
           try {
             return await checkinLock.run(key, async () => {
-              // 优先用无头受控浏览器跑官方控制台（官方前端自己算 interaction），
-              // 失败再回落 HTTP。测试 / 无窗环境用 MAGPIE_PLUGIN_DISABLE_BROWSER=1 关掉。
-              const result = await claimDailyCredit(credential, site, {
-                // 无头浏览器领积分：**默认开**（0.2.49 起）。
-                //
-                // 0.2.47 曾默认关掉它，原因不是「浏览器路径不通」，而是浏览器路径当时
-                // 只做到「点领取按钮」，接着上游必然弹点选图片验证码（「请按下图顺序
-                // 点击四个图形」），而那时插件不会解 —— 开了只是每次多起一个 Chromium
-                // 却仍领不到。2026-12-06 补齐了验证码那段（`captcha-solve.mjs`：
-                // 会话里的识图模型读 4 个中文词 + 3×3 emoji 网格，再按格子中心做真实
-                // 鼠标点击），真机两个账号实测 `claimed: true / +100 积分`。
-                //
-                // 仍然保留显式关闭：`MAGPIE_BAIZHI_BROWSER_CLAIM=0` 或
-                // `MAGPIE_PLUGIN_DISABLE_BROWSER=1`（无窗环境 / 不想让机器起浏览器）。
-                // 验证码解不了时 `captcha-solve.mjs` 会回落成「请到控制台手动领取」，
-                // 绝不把失败记成已领取。
-                browser:
-                  process.env.MAGPIE_BAIZHI_BROWSER_CLAIM !== "0" &&
-                  process.env.MAGPIE_PLUGIN_DISABLE_BROWSER !== "1",
-              })
+              const result = await claimDailyCredit(credential, site, { browser, captchaSolve })
               // 宿主只在 claimed 时记录领取时间；已领取也必须回 claimed，否则卡片会一直黄灯。
               if (result.kind === "already-claimed") return { outcome: "claimed", message: "今日已领取" }
               if (result.kind === "captcha") {
-                return { outcome: "captcha", message: result.message ?? "厂商要求验证码，请到百智云控制台手动领取" }
+                return { outcome: "captcha", message: redactText(result.message ?? "厂商要求验证码，请到百智云控制台手动领取") }
               }
               if (result.kind === "claimed") {
                 usageCache.clear(key)
@@ -917,14 +976,14 @@ export function makeBaizhiPlugin(site = BAIZHI) {
                 return {
                   outcome: "claimed",
                   ...(credit === undefined ? {} : { credit }),
-                  message: result.message ?? (credit === undefined ? "每日积分领取成功" : `每日积分领取成功 +${credit} 积分`),
+                  message: redactText(result.message ?? (credit === undefined ? "每日积分领取成功" : `每日积分领取成功 +${credit} 积分`)),
                 }
               }
-              return { outcome: "failed", message: result.message ?? "每日积分领取失败" }
+              return { outcome: "failed", message: redactText(result.message ?? "每日积分领取失败") }
             })
           } catch (error) {
             // 领取是辅助能力：任何异常都只显示 failed，不能影响推理与额度钩子。
-            return { outcome: "failed", message: error instanceof Error ? error.message : String(error) }
+            return { outcome: "failed", message: redactText(error instanceof Error ? error.message : String(error)) }
           }
         },
       },

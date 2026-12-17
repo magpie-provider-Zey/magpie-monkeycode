@@ -271,6 +271,43 @@ test("页面弹图片验证码：给 captcha 而不是 failed", async () => {
   assert.equal(existsSync(profileDir), false)
 })
 
+test("验证码默认不代解：未开 captchaSolve 时不调用识图、不点格子，直接如实报 captcha", async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), "magpie-claim-captcha-default-"))
+  const handle = fakeHandle(profileDir)
+  const cdp = fakeCdp({
+    pick: foundButton,
+    captcha: { body: "请完成验证", dialogs: ["验证后领取积分"], bigImages: 1 },
+    dialog: {
+      ok: true,
+      thumb: "data:image/png;base64,THUMB",
+      master: "data:image/jpeg;base64,MASTER",
+      imageRect: { left: 100, top: 200, width: 300, height: 300 },
+      confirm: { x: 400, y: 700, disabled: false },
+    },
+  })
+  let solveCalls = 0
+  const result = await claimDailyCreditInBrowser({
+    credential: credential(),
+    site: BAIZHI,
+    browser: { name: "Edge", path: "C:\\Edge\\msedge.exe" },
+    openBrowser: async () => handle,
+    send: cdp.send,
+    readWallet: fakeWallet([{ ok: true, wallet: { temporary: 0, dailyClaimed: false } }]),
+    sleep: async () => {},
+    now: tickingClock(),
+    solve: async () => {
+      solveCalls += 1
+      return { ok: true, cells: [{ row: 0, col: 0 }, { row: 0, col: 2 }, { row: 2, col: 2 }, { row: 1, col: 1 }] }
+    },
+  })
+  assert.equal(result.kind, "captcha")
+  assert.equal(result.message, CAPTCHA_MESSAGE)
+  assert.equal(solveCalls, 0, "默认关闭时绝不调用识图模型")
+  const pressed = cdp.calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")
+  assert.equal(pressed.length, 1, "只点了「每日领积分」，验证码格子一个都没点")
+  assert.equal(existsSync(profileDir), false)
+})
+
 test("验证码：识图认出 4 个格子 → 真实鼠标按顺序点 → 点确认 → 钱包变 ⇒ claimed", async () => {
   const profileDir = mkdtempSync(join(tmpdir(), "magpie-claim-captcha-solve-"))
   const handle = fakeHandle(profileDir)
@@ -309,6 +346,7 @@ test("验证码：识图认出 4 个格子 → 真实鼠标按顺序点 → 点�
     sleep: async () => {},
     now: tickingClock(),
     solve,
+    captchaSolve: true,
   })
 
   assert.deepEqual({ kind: result.kind, credit: result.credit }, { kind: "claimed", credit: 100 })
@@ -361,6 +399,7 @@ test("验证码：没有识图模型 ⇒ captcha（提示手动领取），绝�
     sleep: async () => {},
     now: tickingClock(),
     solve: async () => ({ ok: false, reason: "no-vision-model" }),
+    captchaSolve: true,
   })
 
   assert.equal(result.kind, "captcha", "解不了必须是 captcha，不能是 claimed")
@@ -396,6 +435,7 @@ test("验证码：识图回了看不懂的东西 ⇒ captcha，不硬猜坐标",
     sleep: async () => {},
     now: tickingClock(),
     solve: async () => ({ ok: false, reason: "unparsable", detail: "我看到了三只猫" }),
+    captchaSolve: true,
   })
   assert.equal(result.kind, "captcha")
   assert.match(result.message, /手动领取/)

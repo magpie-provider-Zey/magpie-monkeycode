@@ -26,7 +26,7 @@ test("entryOf：UUID 进 apiId，model 名压成 slug；三种协议都收、隐
   // 实测：同一个模型传 UUID 回 403、传 model 名回 200 —— 请求体里的 model 是后者。
   assert.equal(entry.apiId, "monkeycode-pro/hy3", "请求体里的 model 是平台 model 名（带档位前缀）")
   assert.equal(entry.uuid, "8ca0c30e-08ac-42d5-a4db-584d52fabe98", "UUID 留着做区分，但不用于请求")
-  assert.equal(entry.context, 1048576, "anthropic 通道按 1M 报（平台标的 200K 是软配置）")
+  assert.equal(entry.context, 200000, "hy3 没有 1M 实测证据，照平台标的 200K 报")
   assert.equal(entry.protocol, "anthropic")
   assert.equal(entry.image, true)
   assert.equal(entry.hidden, false)
@@ -98,13 +98,13 @@ test("prettyModelName：只输出模型名，不再往名字里写计费方式",
   assert.equal(prettyModelName("monkeycode-ultra/qwen3.7-max"), "Qwen3.7-Max")
   assert.equal(prettyModelName("qwen3.6-plus"), "Qwen3.6-Plus")
   assert.equal(prettyModelName("minimax-m2.5"), "MiniMax-M2.5")
-  assert.equal(prettyModelName("deepseek-flash"), "DeepSeek-V4.1-Flash", "官方 model id 对齐：deepseek-flash = V4.1 Flash")
+  assert.equal(prettyModelName("deepseek-flash"), "DeepSeek V4.1 Flash 1214", "官方 model id 对齐：deepseek-flash = V4.1 Flash")
   assert.equal(prettyModelName("deepseek-v4-flash"), "DeepSeek-V4-Flash", "带 v4- 的是较早的 V4")
-  assert.equal(prettyModelName("monkeycode-basic/deepseek-flash"), "DeepSeek-V4.1-Flash", "档位前缀不影响覆盖表命中")
+  assert.equal(prettyModelName("monkeycode-basic/deepseek-flash"), "DeepSeek V4.1 Flash 1214", "档位前缀不影响覆盖表命中")
   assert.equal(prettyModelName(""), "")
   // 缓存条目上的 displayName 是同一套口径（读缓存时算出来的那个字段，用户看到的就是它）。
   const entry = entryOf({ id: "u1", model: "monkeycode-basic/deepseek-flash", interface_type: "anthropic" })
-  assert.equal(entry.displayName, "DeepSeek-V4.1-Flash")
+  assert.equal(entry.displayName, "DeepSeek V4.1 Flash 1214")
 })
 
 test("prettyModelName：名字里不再出现计费字样（额度/积分），计费由 rate 徽章表达", async () => {
@@ -180,14 +180,46 @@ test("签名 prompt：没有 system 的请求必须补 FALLBACK_SYSTEM（否则�
   assert.equal(signingPrompt(parseBodyQuietly(patched)), FALLBACK_SYSTEM)
 })
 
-test("上下文窗口按 1M 报（平台标的 200K 是软配置，实测 500K 都能过）", async () => {
+test("上下文窗口：只有实测过 1M 的 deepseek flash 系列按下限 1M 报（平台 200K 是软配置）", async () => {
   const { entryOf, KNOWN_CONTEXT } = await import("../src/monkeycode/catalog.mjs")
-  const raw = { id: "u", model: "m", context_limit: 200000, output_limit: 32000, interface_type: "anthropic" }
-  // magpie 拿这个值决定 agent 何时压缩上下文：报 200K 就会在 200K 丢历史。
-  assert.equal(entryOf(raw).context, 1048576)
+  const base = { id: "u", output_limit: 32000, interface_type: "anthropic", context_limit: 200000 }
+  const quietLookup = { contextLookup: () => undefined }
+  // 实测 500K 都能过的两条：平台标 200K 也要抬到 1M（magpie 以此决定何时压缩上下文）。
+  assert.equal(entryOf({ ...base, model: "deepseek-flash" }, quietLookup).context, 1048576)
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-flash" }, quietLookup).context, 1048576)
+  assert.equal(entryOf({ ...base, model: "monkeycode-basic/deepseek-v4-flash" }, quietLookup).context, 1048576)
   assert.equal(KNOWN_CONTEXT, 1048576)
   // 平台给得更大时不被压小。
-  assert.equal(entryOf({ ...raw, context_limit: 2000000 }).context, 2000000)
+  assert.equal(entryOf({ ...base, model: "deepseek-flash", context_limit: 2000000 }, quietLookup).context, 2000000)
+})
+
+test("上下文窗口：其余 anthropic 模型照平台值，平台没给才查模型库（不许一刀切 1M）", async () => {
+  const { entryOf } = await import("../src/monkeycode/catalog.mjs")
+  const base = { id: "u", output_limit: 32000, interface_type: "anthropic", context_limit: 200000 }
+  const quietLookup = { contextLookup: () => { throw new Error("平台给了值就不该查模型库") } }
+  for (const model of [
+    "monkeycode-basic/minimax-m2.5",
+    "monkeycode-pro/kimi-k2.6",
+    "monkeycode-pro/hy3",
+    "monkeycode-basic/glm-5.3-flash",
+    "monkeycode-basic/qwen3.5-plus",
+    "monkeycode-pro/deepseek-v4-pro",
+    "minimax-m2.5",
+  ]) {
+    assert.equal(entryOf({ ...base, model }, quietLookup).context, 200000, `${model} 应照平台 200K`)
+  }
+  // 平台没给（0）时查模型库，查到的值原样采用；查不到不编（0 交给宿主）。
+  const looked = entryOf({ ...base, model: "monkeycode-basic/minimax-m2.5", context_limit: 0 }, {
+    contextLookup: (id) => (id === "minimax-m2.5" ? 204800 : undefined),
+  })
+  assert.equal(looked.context, 204800, "平台没给窗口时用模型库查表值")
+  const unknown = entryOf({ ...base, model: "monkeycode-basic/unknown-x", context_limit: 0 }, { contextLookup: () => undefined })
+  assert.equal(unknown.context, 0, "模型库也查不到就报 0，不编 1M")
+  // Responses 通道照旧不看模型库、也不抬 1M。
+  const responses = entryOf({ id: "r", model: "monkeycode-basic/qwen3.8-flash", interface_type: "openai_responses", context_limit: 0 }, {
+    contextLookup: () => 1_048_576,
+  })
+  assert.equal(responses.context, 0)
 })
 
 test("签名 prompt：没有 system 的请求必须补 FALLBACK_SYSTEM（否则网关一律 403）", async () => {
@@ -406,7 +438,7 @@ function writeLegacyCatalogDir() {
       apiId: "deepseek-flash",
       uuid: "44444444-4444-4444-8444-444444444444",
       name: "deepseek-flash",
-      displayName: "DeepSeek-V4.1-Flash",
+      displayName: "DeepSeek V4.1 Flash 1214",
       context: 1048576,
       output: 32000,
       image: true,
@@ -417,7 +449,7 @@ function writeLegacyCatalogDir() {
       apiId: "monkeycode-basic/deepseek-flash",
       uuid: "55555555-5555-4555-8555-555555555555",
       name: "monkeycode-basic/deepseek-flash",
-      displayName: "DeepSeek-V4.1-Flash · 基础档",
+      displayName: "DeepSeek V4.1 Flash 1214 · 基础档",
       context: 1048576,
       output: 32000,
       image: true,
@@ -461,8 +493,8 @@ test("readCatalog ⑤：旧缓存的「基础档/专业档/旗舰档」读出即
         "GLM-5.3-Flash",
         "HY3",
         "Qwen3.7-Max",
-        "DeepSeek-V4.1-Flash",
-        "DeepSeek-V4.1-Flash",
+        "DeepSeek V4.1 Flash 1214",
+        "DeepSeek V4.1 Flash 1214",
       ],
     )
     // 除了 displayName（和补上的 protocol 默认值），其它字段一个字都不许动（uuid 还要用来区分记录）。
@@ -496,7 +528,7 @@ test("readCatalog + filterByTier：重算后的目录照常去重（积分孪生
       const narrowed = filterByTier(catalog.models, catalog.tier)
       assert.deepEqual(idsOf(narrowed), ["monkeycode-basic-glm-5-3-flash", "monkeycode-basic-deepseek-flash"])
       // 留下来的那条也必须是重算过的名字（否则「去重对了、名字还是旧的」会漏网）。
-      assert.equal(narrowed[1].displayName, "DeepSeek-V4.1-Flash")
+      assert.equal(narrowed[1].displayName, "DeepSeek V4.1 Flash 1214")
     })
 
     // 逃生阀：只关去重，权限过滤照旧（basic 账号仍然看不到 pro / ultra）。
@@ -510,8 +542,8 @@ test("readCatalog + filterByTier：重算后的目录照常去重（积分孪生
           ["monkeycode-basic-glm-5-3-flash", "deepseek-flash", "monkeycode-basic-deepseek-flash"],
         )
         // 逃生阀下重算照样生效（改名与去重是两件事）。
-        assert.equal(escaped.find((model) => model.id === "deepseek-flash").displayName, "DeepSeek-V4.1-Flash")
-        assert.equal(escaped.find((model) => model.id === "monkeycode-basic-deepseek-flash").displayName, "DeepSeek-V4.1-Flash")
+        assert.equal(escaped.find((model) => model.id === "deepseek-flash").displayName, "DeepSeek V4.1 Flash 1214")
+        assert.equal(escaped.find((model) => model.id === "monkeycode-basic-deepseek-flash").displayName, "DeepSeek V4.1 Flash 1214")
       })
     } finally {
       if (previousOptOut === undefined) delete process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS

@@ -10,9 +10,10 @@
 //     is_hidden: true/false, is_free: false }
 //
 // 三个关键事实：
-// 1. **请求体里的 `model` 必须是这个 UUID**，不是 `deepseek-v4-pro` 这种名字 ——
-//    用名字打网关会回「模型不存在或无权访问」（502）。
-// 2. 上下文是 **200000**，不是我们早先记的 1M。
+// 1. **请求体里的 `model` 必须是平台原值（带档位前缀）**，不是这个 UUID、不是 slug、
+//    也不一定是裸名 —— 2026-11-04 实测 UUID 回 403、`monkeycode-basic/deepseek-flash`
+//    这种平台原值回 200（见 entryOf 的 apiId 注释）。
+// 2. 平台标称上下文是 **200000**；只有实测过 1M 的 deepseek flash 系列抬到 1M（见 entryOf）。
 // 3. `is_hidden: true` 的有 20 条（内部/未上架），不该显示给用户。
 //
 // ## 为什么目录不能现拉
@@ -21,12 +22,15 @@
 // 在里面做网络请求会变成「已登录但 magpie 无法列出它」（2026-11-04 真机事故）。
 // 所以：**拉取在后台做，钩子只读缓存**。
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 // UA 只从 platform-http 取一份（目录、平台 REST、网关共用同一条），见那里的注释。
 import { UA } from "../platform-http.mjs"
+// 非实测 1M 的模型（minimax / kimi / hy3 / glm / qwen 等）查 magpie 模型库的窗口。
+import { contextOf as lookupModelContext } from "../model-context.mjs"
 
 /**
  * 已知的真实窗口下限：实测 500K token 的请求照样 200，DeepSeek v4 系列是 1M。
@@ -34,18 +38,47 @@ import { UA } from "../platform-http.mjs"
  */
 export const KNOWN_CONTEXT = 1_048_576
 
+/**
+ * 实测过 1M 窗口的模型（去掉档位前缀后的 base 名）。
+ * 2026-11-04 实测 500K token 请求 200 的是 DeepSeek v4 flash 系列；
+ * 其余 anthropic 模型（minimax / kimi / hy3 / glm / qwen / deepseek-v4-pro 等）
+ * 没有 1M 证据，照平台值或模型库查表值，报大了上游 400 等于模型不可用。
+ */
+const ONE_MILLION_BASE = /^deepseek-(?:v4-)?flash(?:-[a-z0-9.]+)*$/i
+
 /** 缓存多久算过期（毫秒）。 */
 export const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 
 /**
  * 缓存文件位置（按 provider 分开：国内站与国际站的目录不同）。
  *
+ * `account` 可选：给了就落到按账号隔离的文件（`__<sha256 前 12 位>`），
+ * 同 provider 两个账号的 tier / verdict 不互相覆盖。不给仍是老的共享文件。
+ *
  * `MAGPIE_MONKEYCODE_CACHE_DIR` 只给单测用 —— 否则测试会读到开发机上真实的
  * 账号缓存（那里面可能是「探测后全不可用 ⇒ 空表」），断言就随机器状态飘。
  */
-export function catalogPath(providerId) {
+export function catalogPath(providerId, account) {
   const dir = process.env.MAGPIE_MONKEYCODE_CACHE_DIR ?? join(homedir(), ".cache", "magpie")
+  if (typeof account === "string" && account.trim().length > 0) {
+    const tag = createHash("sha256").update(account.trim()).digest("hex").slice(0, 12)
+    return join(dir, `monkeycode-models-${providerId}__${tag}.json`)
+  }
   return join(dir, `monkeycode-models-${providerId}.json`)
+}
+
+/** 从凭据 / cookie 推出账号键（只用不可逆短哈希，不把 token 写进文件名）。 */
+export function accountKeyOf({ credential, cookie } = {}) {
+  if (credential && typeof credential.user_id === "string" && credential.user_id.trim().length > 0) {
+    return `uid:${credential.user_id.trim()}`
+  }
+  if (credential && typeof credential.access_token === "string" && credential.access_token.length > 0) {
+    return `key:${createHash("sha256").update(credential.access_token).digest("hex").slice(0, 16)}`
+  }
+  if (typeof cookie === "string" && cookie.trim().length > 0) {
+    return `cookie:${createHash("sha256").update(cookie.trim()).digest("hex").slice(0, 16)}`
+  }
+  return undefined
 }
 
 /** 模型品牌的美化写法（平台给的是 `glm-5.3-flash` 这种小写串）。 */
@@ -90,16 +123,18 @@ const TIERS = Object.freeze({
 /**
  * 显示名覆盖表：平台下发的 model 名里没有版本号，而用户需要知道自己在用什么。
  *
- * 判据不是「猜」，是**与 DeepSeek 官方 model id 一一对应**（2026-12-09 核对
- * models.dev 的 deepseek provider 条目）：
- *   · `deepseek-flash`     → DeepSeek V4.1 Flash 1017（released 2026-10-17）
- *   · `deepseek-v4-flash`  → DeepSeek V4 Flash（同名，无 1017 后缀）
- * 平台这两个 id 与官方同名，所以直接补上官方版本名。
+ * 判据是**与 DeepSeek 官方 model id 一一对应**：
+ *   · `deepseek-flash`     → `DeepSeek V4.1 Flash 1214`
+ *   · `deepseek-v4-flash`  → `DeepSeek-V4-Flash`
+ * 版本出处：2026-12-17 统一指纹（模型实验室 3489 串行、每模型 3 样本）判定
+ * MonkeyCode 国内站 `deepseek-flash` 为 1214（99.6%）、国际站为 1214（96.8%）；
+ * 2026-12-15 两站还是 1017（99.7% / 99.3%）。宿主已把显示名改成
+ * `DeepSeek V4.1 Flash 1214`，插件内覆盖同步对齐；模型 id 不动。
  *
  * ⚠ 表里只放**有出处**的条目。拿不准的不要写进来 —— 名字写错比不写更糟。
  */
 const DISPLAY_NAME_OVERRIDES = Object.freeze({
-  "deepseek-flash": "DeepSeek-V4.1-Flash",
+  "deepseek-flash": "DeepSeek V4.1 Flash 1214",
   "deepseek-v4-flash": "DeepSeek-V4-Flash",
 })
 
@@ -115,7 +150,7 @@ const DISPLAY_NAME_OVERRIDES = Object.freeze({
  * 档位前缀只影响「这个号能不能用」，不进显示名。
  *
  * @param {string} raw 平台给的 model 字段
- * @returns {string} 例如 `GLM-5.3-Flash`、`DeepSeek-V4.1-Flash`
+ * @returns {string} 例如 `GLM-5.3-Flash`、`DeepSeek V4.1 Flash 1214`
  */
 export function prettyModelName(raw) {
   const text = String(raw ?? "").trim()
@@ -235,9 +270,9 @@ export async function fetchPrices(cookie, site, { fetchImpl = fetch, timeoutMs =
 
 /**
  * 把平台返回的一条模型编译成缓存条目。
- * @returns {{ id: string, apiId: string, name: string, protocol: string, context: number, output: number, image: boolean, free: boolean, hidden: boolean } | undefined}
+ * @returns {{ id: string, apiId: string, name: string, protocol: string, context: number, output: number, image: boolean, free: boolean, hidden: boolean, thinking: boolean, toolcall: boolean, thinkingLevels: string[] } | undefined}
  */
-export function entryOf(raw) {
+export function entryOf(raw, { contextLookup = lookupModelContext } = {}) {
   if (raw === null || typeof raw !== "object") return undefined
   const uuid = typeof raw.id === "string" ? raw.id.trim() : ""
   const upstream = typeof raw.model === "string" ? raw.model.trim() : ""
@@ -258,18 +293,35 @@ export function entryOf(raw) {
   // 平台的 context_limit 是**软配置**，不是硬限制：2026-11-04 实测
   // `monkeycode/deepseek-flash` 标的 200000，实际 240K、500K token 的请求都是 200。
   //
-  // 既然平台老实不到底，这里**直接按 1M 报**（DeepSeek v4 系列的真实窗口）：
-  // magpie 用这个值决定 agent 什么时候压缩上下文，报小了它会在 200K 就开始丢历史，
-  // 而模型明明还能吃 —— 用户看到的就是「请求超出其 200K 上下文，已跳过」。
-  // 想更保守可以设 MAGPIE_MONKEYCODE_CONTEXT_FLOOR（只抬不压）。
+  // 既然平台老实不到底，**只对实测过 1M 的 deepseek flash 系列按下限 1M 报**
+  // （DeepSeek v4 flash 的真实窗口）：magpie 用这个值决定 agent 什么时候压缩上下文，
+  // 报小了它会在 200K 就开始丢历史，而模型明明还能吃 —— 用户看到的就是
+  // 「请求超出其 200K 上下文，已跳过」。想调高可设 MAGPIE_MONKEYCODE_CONTEXT_FLOOR
+  // （只抬不压，也只作用于这一系列）。
   //
-  // ⚠ Responses 那批（gpt / grok / qwen-flash）**没有 1M 的实测证据**：抬到 1M 的
+  // ⚠ 其余 anthropic 模型（minimax / kimi / hy3 / glm / qwen / deepseek-v4-pro 等）
+  // 和 Responses 那批（gpt / grok / qwen-flash）**没有 1M 的实测证据**：抬到 1M 的
   // 代价是 agent 不压缩、上游回 400，而 400 在 magpie 里等于「这个模型不可用」。
-  // 所以只对有过实测的 anthropic 通道抬，Responses 通道照平台值走。
+  // 这些模型照平台值走；平台没给（0）时查模型库（model-context.mjs），查不到就 0。
   const floorEnv = Number(process.env.MAGPIE_MONKEYCODE_CONTEXT_FLOOR ?? "")
   const known = Number.isFinite(floorEnv) && floorEnv > 0 ? Math.max(floorEnv, KNOWN_CONTEXT) : KNOWN_CONTEXT
-  const context = protocol === "anthropic" ? Math.max(platformContext, known) : platformContext
+  const measuredOneMillion = protocol === "anthropic" && ONE_MILLION_BASE.test(baseOf(upstream))
+  let context = platformContext
+  if (measuredOneMillion) {
+    context = Math.max(platformContext, known)
+  } else if (protocol === "anthropic" && platformContext <= 0) {
+    const looked = contextLookup(baseOf(upstream))
+    context = Number.isFinite(Number(looked)) && Number(looked) > 0 ? Number(looked) : 0
+  }
   const output = Number.isFinite(Number(raw.output_limit)) ? Number(raw.output_limit) : 0
+  // 平台样本带 `thinking_enabled: true`（见文件顶部 2026-11-04 实测报文）。
+  // 没有该字段时按 false（不编造思考能力）；`toolcall` 默认 true：2026-12-09 实测
+  // 两站全部可调模型都通过带 tools 的请求并返回 tool_use，只有平台明确说 false 才关。
+  const thinking = raw.thinking_enabled === true
+  const toolcall = raw.tool_call === false || raw.supports_tools === false ? false : true
+  const thinkingLevels = Array.isArray(raw.reasoning_efforts)
+    ? raw.reasoning_efforts.map((level) => String(level ?? "").trim()).filter((level) => level.length > 0)
+    : []
   return {
     id,
     // ⚠⚠ 请求体里的 `model` 必须是**平台 model 字段的原值**（带档位前缀），
@@ -290,6 +342,9 @@ export function entryOf(raw) {
     // （`monkeycode-basic/deepseek-v4-flash` 流式/非流式都 200），
     // 所以不能当垃圾丢掉 —— 只记下来，由展示层决定要不要标「未上架」。
     hidden: raw.is_hidden === true,
+    thinking,
+    toolcall,
+    ...(thinkingLevels.length > 0 ? { thinkingLevels } : {}),
   }
 }
 
@@ -358,34 +413,62 @@ export async function fetchCatalog(cookie, site, { fetchImpl = fetch, timeoutMs 
   return { ok: true, models }
 }
 
-/** 写缓存。`tier` 一并落盘：读的时候按它再筛一遍，刷新时也沿用它。 */
-export function writeCatalog(providerId, models, { tier, fetchedAt = Date.now() } = {}) {
-  const file = catalogPath(providerId)
+function lastGoodPath(file) {
+  return `${file}.last-good.json`
+}
+
+function writeAtomic(file, text) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
   try {
-    mkdirSync(join(file, ".."), { recursive: true })
+    writeFileSync(tmp, text)
+    renameSync(tmp, file)
+    return true
+  } catch {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {}
+    return false
+  }
+}
+
+function writeCatalogFile(file, payload) {
+  const text = `${JSON.stringify(payload, null, 2)}\n`
+  if (!writeAtomic(file, text)) return false
+  // last-good 是一份同样原子写的副本：主文件损坏 / 半截时仍能读出上一份好目录。
+  writeAtomic(lastGoodPath(file), text)
+  return true
+}
+
+/**
+ * 写缓存。`tier` 一并落盘：读的时候按它再筛一遍，刷新时也沿用它。
+ * `account` 给了就额外写一份按账号隔离的文件（共享文件保留给 config 钩子兜底）。
+ * 原子写：先写 `.tmp` 再 rename，掉电不会留下半截 JSON。
+ */
+export function writeCatalog(providerId, models, { tier, fetchedAt = Date.now(), account } = {}) {
+  try {
     const payload = {
       fetchedAt,
       models,
       ...(tier === undefined ? {} : { tier }),
+      ...(typeof account === "string" && account.trim().length > 0 ? { account: account.trim() } : {}),
     }
-    writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`)
+    const shared = catalogPath(providerId)
+    mkdirSync(join(shared, ".."), { recursive: true })
+    if (!writeCatalogFile(shared, payload)) return false
+    if (typeof account === "string" && account.trim().length > 0) {
+      const scoped = catalogPath(providerId, account)
+      mkdirSync(join(scoped, ".."), { recursive: true })
+      writeCatalogFile(scoped, payload)
+    }
     return true
   } catch {
     return false
   }
 }
 
-/**
- * 读缓存；没有或损坏返回 undefined。
- *
- * ⚠ `displayName` **在这里重算**，不用缓存里存的那份：缓存是先落盘的，文案改过之后
- * 老缓存里的旧标签（`· 基础档`）会一直顶在 magpie 的模型列表上，而这份缓存要 6 小时
- * 才过期（还得等平台上登录态可用）。显示名只由 `apiId` / `name` 决定，随时能重算 ——
- * 改文案不该要求用户重拉目录。
- */
-export function readCatalog(providerId) {
+function parseCatalogFile(file) {
   try {
-    const parsed = JSON.parse(readFileSync(catalogPath(providerId), "utf8"))
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
     if (!Array.isArray(parsed?.models) || parsed.models.length === 0) return undefined
     const models = parsed.models.map((model) => {
       if (model === null || typeof model !== "object") return model
@@ -404,10 +487,37 @@ export function readCatalog(providerId) {
       // 落盘时用的档位。读的时候再按它筛一遍（幂等），这样即使某次刷新没传
       // tier，也不会把 pro / ultra 又放回来。
       ...(typeof parsed.tier === "string" ? { tier: parsed.tier } : {}),
+      ...(typeof parsed.account === "string" ? { account: parsed.account } : {}),
     }
   } catch {
     return undefined
   }
+}
+
+function readCatalogFile(file) {
+  return parseCatalogFile(file) ?? parseCatalogFile(lastGoodPath(file))
+}
+
+/**
+ * 读缓存；没有或损坏返回 undefined（主文件坏了退回 last-good 副本）。
+ *
+ * ⚠ `displayName` **在这里重算**，不用缓存里存的那份：缓存是先落盘的，文案改过之后
+ * 老缓存里的旧标签（`· 基础档`）会一直顶在 magpie 的模型列表上，而这份缓存要 6 小时
+ * 才过期（还得等平台上登录态可用）。显示名只由 `apiId` / `name` 决定，随时能重算 ——
+ * 改文案不该要求用户重拉目录。
+ *
+ * `account` 给了先读该账号的隔离文件；没有再退回共享文件（若共享文件标了别的账号则不串）。
+ */
+export function readCatalog(providerId, { account } = {}) {
+  const scopedAccount = typeof account === "string" && account.trim().length > 0 ? account.trim() : undefined
+  if (scopedAccount !== undefined) {
+    const scoped = readCatalogFile(catalogPath(providerId, scopedAccount))
+    if (scoped !== undefined) return scoped
+  }
+  const shared = readCatalogFile(catalogPath(providerId))
+  if (shared === undefined) return undefined
+  if (scopedAccount !== undefined && shared.account !== undefined && shared.account !== scopedAccount) return undefined
+  return shared
 }
 
 /**
@@ -689,13 +799,53 @@ async function catalogSnapshot(cookie, site, { fetchImpl = fetch, timeoutMs = 20
  * `stamp` 是落盘那一刻的时间戳：期间缓存若被另一次刷新（换档位 / 换账号）重写，
  * 这一轮的探测结果就作废，不许拿旧的盖新的。
  */
-function probeInBackground(credential, site, models, { fetchImpl = fetch, timeoutMs = 20_000, tier, stamp } = {}) {
+function probeInBackground(credential, site, models, { fetchImpl = fetch, timeoutMs = 20_000, tier, stamp, account } = {}) {
   return probeCatalog(credential, site, models, { fetchImpl, timeoutMs })
     .then((probed) => {
-      if (readCatalog(site.id)?.fetchedAt !== stamp) return false
-      return writeCatalog(site.id, probed, { tier, fetchedAt: stamp })
+      if (readCatalog(site.id, { account })?.fetchedAt !== stamp) return false
+      return writeCatalog(site.id, probed, { tier, fetchedAt: stamp, account })
     })
     .catch(() => {})
+}
+
+/** 目录刷新的 single-flight 表：键 = provider + 账号（同账号并发只跑一轮）。 */
+const catalogInflight = new Map()
+
+function withCatalogFlight(key, run) {
+  const existing = catalogInflight.get(key)
+  if (existing !== undefined) return existing
+  let task = Promise.resolve().then(run)
+  task = task.finally(() => {
+    if (catalogInflight.get(key) === task) catalogInflight.delete(key)
+  })
+  catalogInflight.set(key, task)
+  return task
+}
+
+function flightKey(site, account) {
+  return `${site.id}\n${account ?? "shared"}`
+}
+
+async function refreshOnce(cookie, site, options = {}) {
+  const account = options.account ?? accountKeyOf({ credential: options.credential, cookie })
+  const tier = options.tier ?? readCatalog(site.id, { account })?.tier
+  const snapshot = await catalogSnapshot(cookie, site, { ...options, tier })
+  if (!snapshot.ok) return { ok: false, error: snapshot.error }
+  const stamp = Date.now()
+  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp, account })) {
+    return { ok: false, error: "目录缓存写不进去" }
+  }
+  const probing = options.probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
+  if (probing && options.credential !== undefined) {
+    probeInBackground(options.credential, site, snapshot.models, {
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs,
+      tier,
+      stamp,
+      account,
+    })
+  }
+  return { ok: true, count: snapshot.models.length }
 }
 
 /**
@@ -709,21 +859,9 @@ function probeInBackground(credential, site, models, { fetchImpl = fetch, timeou
  * 只有 `absent` 会被剔出列表，见 `probeVerdict` 的三分判据。
  */
 export async function refreshCatalog(cookie, site, options = {}) {
-  const tier = options.tier ?? readCatalog(site.id)?.tier
-  const snapshot = await catalogSnapshot(cookie, site, { ...options, tier })
-  if (!snapshot.ok) return false
-  const stamp = Date.now()
-  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp })) return false
-  const probing = options.probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
-  if (probing && options.credential !== undefined) {
-    probeInBackground(options.credential, site, snapshot.models, {
-      fetchImpl: options.fetchImpl,
-      timeoutMs: options.timeoutMs,
-      tier,
-      stamp,
-    })
-  }
-  return true
+  const account = options.account ?? accountKeyOf({ credential: options.credential, cookie })
+  const result = await withCatalogFlight(flightKey(site, account), () => refreshOnce(cookie, site, { ...options, account }))
+  return result.ok === true
 }
 
 /**
@@ -745,16 +883,14 @@ export async function refreshCatalog(cookie, site, options = {}) {
  *
  * @returns {Promise<{ ok: boolean, count?: number, error?: string }>}
  */
-export async function warmCatalog(cookie, site, { fetchImpl = fetch, timeoutMs = 20_000, tier, credential, probe } = {}) {
-  const snapshot = await catalogSnapshot(cookie, site, { fetchImpl, timeoutMs, tier })
-  if (!snapshot.ok) return { ok: false, error: snapshot.error }
-  const stamp = Date.now()
-  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp })) {
-    return { ok: false, error: "目录缓存写不进去" }
-  }
-  const probing = probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
-  if (probing && credential !== undefined) {
-    probeInBackground(credential, site, snapshot.models, { fetchImpl, timeoutMs, tier, stamp })
-  }
-  return { ok: true, count: snapshot.models.length }
+export async function warmCatalog(cookie, site, { fetchImpl = fetch, timeoutMs = 20_000, tier, credential, probe, account } = {}) {
+  const resolvedAccount = account ?? accountKeyOf({ credential, cookie })
+  return await withCatalogFlight(flightKey(site, resolvedAccount), () => refreshOnce(cookie, site, {
+    fetchImpl,
+    timeoutMs,
+    tier,
+    credential,
+    probe,
+    account: resolvedAccount,
+  }))
 }

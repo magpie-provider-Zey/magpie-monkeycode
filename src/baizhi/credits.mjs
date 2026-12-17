@@ -120,9 +120,11 @@ async function classifyUnclaimedClaim({ value, walletBefore, cookie, site, fetch
  * 实际到账只认领取前后 `temporary_credit_cents` 的正差额；上游报文没有金额、
  * 复读钱包失败或没有正差额时，只报告通用成功，不硬编码 100。
  *
- * @param {{fetchImpl?:Function, timeoutMs?:number, browser?:boolean, browserTimeoutMs?:number, browserClaim?:Function}} [options]
- *   `browser`：用真实浏览器点官方页面（`runtime.mjs` 的 checkin 默认开启；测试环境用
- *   `MAGPIE_PLUGIN_DISABLE_BROWSER=1` 关掉）。`browserClaim` 仅供单测注入假实现。
+ * @param {{fetchImpl?:Function, timeoutMs?:number, browser?:boolean, browserTimeoutMs?:number, browserClaim?:Function, captchaSolve?:boolean}} [options]
+ *   `browser`：用真实浏览器点官方页面（默认关，需插件选项 `auto_browser_claim` 开启；
+ *   测试环境用 `MAGPIE_PLUGIN_DISABLE_BROWSER=1` 关掉）。`captchaSolve`：遇到点选图片验证码时
+ *   是否交给识图模型并真实点击（默认关，需插件选项 `captcha_solve` 开启）。
+ *   `browserClaim` 仅供单测注入假实现。
  */
 export async function claimDailyCredit(credential, site, {
   fetchImpl = fetch,
@@ -130,6 +132,7 @@ export async function claimDailyCredit(credential, site, {
   browser = false,
   browserTimeoutMs = 90_000,
   browserClaim,
+  captchaSolve = false,
 } = {}) {
   const cookie = cookieOf(credential, site.sessionCookies, site.sessionCookie)
   if (cookie === undefined) {
@@ -144,7 +147,7 @@ export async function claimDailyCredit(credential, site, {
     try {
       // 动态 import：daily-claim-browser 反过来要用本模块的 fetchWallet，静态互引会成环。
       const run = browserClaim ?? (await import("./daily-claim-browser.mjs")).claimDailyCreditInBrowser
-      const result = await run({ credential, site, fetchImpl, timeoutMs: browserTimeoutMs })
+      const result = await run({ credential, site, fetchImpl, timeoutMs: browserTimeoutMs, captchaSolve })
       if (result !== undefined && result.kind !== "failed") return result
       browserFailure = result?.message
     } catch (error) {

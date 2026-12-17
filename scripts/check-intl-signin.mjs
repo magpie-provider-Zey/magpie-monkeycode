@@ -14,8 +14,9 @@
 // 用法：
 //   node scripts/check-intl-signin.mjs
 //   node scripts/check-intl-signin.mjs --cookie 'monkeycode_ai_session=…'
-//   node scripts/check-intl-signin.mjs --gateway http://127.0.0.1:3425
+//   node scripts/check-intl-signin.mjs --gateway http://127.0.0.1:3426
 //
+// 默认走本机 3426 shim（禁止直连 3425）。
 // 退出码：0 = 两条判据都成立；2 = 有判据不成立（打印是哪一条）。
 
 import { readFileSync } from "node:fs"
@@ -26,7 +27,7 @@ const PROVIDER = "monkeycodeintl"
 const PLATFORM = "https://monkeycode-ai.net"
 
 function argsOf(argv) {
-  const out = { cookie: undefined, gateway: "http://127.0.0.1:3425" }
+  const out = { cookie: undefined, gateway: "http://127.0.0.1:3426" }
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--cookie") out.cookie = argv[(i += 1)]
     else if (argv[i] === "--gateway") out.gateway = argv[(i += 1)] ?? out.gateway

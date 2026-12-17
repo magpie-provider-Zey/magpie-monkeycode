@@ -43,6 +43,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { SITES } from "../sites.mjs"
+import { createScrubber } from "../redact.mjs"
 // 「已导入」台账：与手动「用百智云账号开通」**同一个文件、同一种格式**，
 // 否则自动路径开过的号会被手动路径再导一遍（重复一次 SSO）。
 import { markImported as markImportedInLedger } from "./sso-import.mjs"
@@ -178,27 +179,10 @@ function verifyWritten(store, key, body) {
 }
 
 /**
- * 把一个字符串里出现的会话 / 凭据抹掉。日志与返回值都只写「发生了什么」，不写能用的东西。
- *
- * 两层，缺一层都会漏：
- *   ① **已知值**：我们手上那份会话串 / access_token / signing_secret / session_cookie；
- *   ② **按形状**：错误信息常常不是我们拼的（SSO、宿主、fetch 都会往外抛），
- *      里面的 `access_token=…` / `signing_secret=…` / cookie 对、以及裸的 `oma_…` 串，
- *      我们并不知道具体值 —— 只能按字段名与前缀抹。
- *   第 ② 层就是「SSO 自己抛错、我们还没拿到凭据」时唯一的防线。
+ * 把一个字符串里出现的会话 / 凭据抹掉。实现已收拢到 src/redact.mjs（与 loader /
+ * usage / 百智云错误文本共用同一套三层脱敏），这里只保留原来的调用名。
  */
-const SECRET_FIELD = /(^|[^A-Za-z0-9_-])((?:sl-session|baizhi_session|monkeycode_ai_session|access_token|signing_secret|session_cookie|refresh|api_key)=)[^\s;&"'),\]]+/gi
-const BARE_SECRET = /\b(?:oma_|sk-|sk_)[A-Za-z0-9._-]{8,}\b/g
-
-function scrubber(secrets = []) {
-  const list = secrets.filter((value) => typeof value === "string" && value.length >= 8)
-  return (message) => {
-    let text = String(message ?? "")
-    for (const secret of list) text = text.split(secret).join("<redacted>")
-    text = text.replace(SECRET_FIELD, "$1$2<redacted>")
-    return text.replace(BARE_SECRET, "<redacted>")
-  }
-}
+const scrubber = createScrubber
 
 // ── 写锁：一次只让一个自动开通做「读 → 判键 → 写 → 回读」────────────────
 //

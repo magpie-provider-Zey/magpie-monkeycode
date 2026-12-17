@@ -17,9 +17,10 @@
 // 用法：
 //   node scripts/probe-vision.mjs                      # 测网关 /v1/models 里的每个模型
 //   node scripts/probe-vision.mjs <provider/model> …   # 只测这几个
-//   MAGPIE_GATEWAY=http://127.0.0.1:3425 node scripts/probe-vision.mjs
+//   MAGPIE_GATEWAY=http://127.0.0.1:3426 node scripts/probe-vision.mjs
 //   node scripts/probe-vision.mjs --vision-only        # 只测 magpie 设置里的识图模型
 //
+// 默认走本机 3426 shim（禁止直连 3425）；可用 MAGPIE_GATEWAY 覆盖。
 // 它只读 ~/.config/magpie/settings.json 和本机网关，不发外部请求，不改任何配置。
 //
 // 它回答的是**端到端**那个问题：「我发一张图，它能不能看见」——
@@ -35,7 +36,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-const GATEWAY = (process.env.MAGPIE_GATEWAY ?? "http://127.0.0.1:3425").replace(/\/+$/, "")
+const GATEWAY = (process.env.MAGPIE_GATEWAY ?? "http://127.0.0.1:3426").replace(/\/+$/, "")
 const CONFIG = join(homedir(), ".config", "magpie", "settings.json")
 
 // 一张 320×120 的白底 PNG，上面写着 MAGPIE-VISION-TEST 42。

@@ -210,20 +210,23 @@ test("国际版原样 4 个：API Key / 账号密码 / 本机导入 / 浏览器�
   }
 })
 
-test("邀请首选开关只给国内站与百智云：同 key、默认关、placement top，国际站没有", async () => {
+test("插件选项：邀请首选只给国内站与百智云；自动签到等安全开关三站都有且默认关", async () => {
   const cn = await entry.MonkeyCodeAuthPlugin({ client: {} })
   const intl = await entry.MonkeyCodeIntlAuthPlugin({ client: {} })
   const bz = await entry.BaizhiAuthPlugin({ client: {} })
-  for (const [name, plugin] of [["monkeycode", cn], ["baizhi", bz]]) {
-    assert.equal(plugin.auth.options.length, 1, `${name} 只新增一个邀请开关`)
-    const option = plugin.auth.options[0]
-    assert.equal(option.key, "invite_preferred")
-    assert.equal(option.label, "首选账号作为邀请源")
-    assert.equal(option.default, false)
-    assert.equal(option.placement, "top")
-    assert.equal("top" in option, false, "宿主字段是 placement:'top'，不是 top:true")
+  const keysOf = (plugin) => (plugin.auth.options ?? []).map((option) => option.key)
+  assert.deepEqual(keysOf(cn), ["invite_preferred", "auto_checkin"])
+  assert.deepEqual(keysOf(intl), ["auto_checkin"])
+  assert.deepEqual(keysOf(bz), ["invite_preferred", "auto_checkin", "auto_browser_claim", "captcha_solve"])
+  for (const plugin of [cn, intl, bz]) {
+    for (const option of plugin.auth.options) {
+      assert.equal(option.default, false, `${option.key} 必须默认关闭`)
+      assert.equal(option.placement, "top")
+      assert.equal("top" in option, false, "宿主字段是 placement:'top'，不是 top:true")
+    }
   }
-  assert.equal(intl.auth.options, undefined, "国际站不得声明 invite_preferred")
+  const invite = cn.auth.options.find((option) => option.key === "invite_preferred")
+  assert.equal(invite.label, "首选账号作为邀请源")
   assert.deepEqual(types(cn), ["oauth"])
   assert.deepEqual(types(intl), ["api", "oauth", "oauth", "oauth"])
   assert.deepEqual(types(bz), ["oauth", "oauth"])
@@ -1171,7 +1174,7 @@ test("三个插件各自只注册自己的 provider", async () => {
   // 模型数取决于「平台目录缓存有没有落盘」：内置快照 4 条是兜底，
   // 登录后拉到的是**这个账号的**真实目录（平台按权限给，国际站实测 4 条）优先。
   // 这里只要求非空、且不写死具体数字。
-  assert.ok(Object.keys(cfg.provider.monkeycode.models).length >= 4)
+  assert.ok(Object.keys(cfg.provider.monkeycode.models).length >= 2)
   // 兜底**不许带档位前缀**：basic / pro / ultra 三档各一条会让账号看到自己调不了的
   // 模型（用户原话：「basic 额度 pro 额度 ultra 额度还有积分计费，怎么这么多」）。
   for (const id of Object.keys(cfg.provider.monkeycode.models)) {
@@ -1240,7 +1243,7 @@ const MONKEYCODE_FACTORIES = [
 
 const UPGRADE_NAMES = {
   "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
-  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "monkeycode-basic-deepseek-flash": "DeepSeek V4.1 Flash 1214",
   "qwen3-6-plus": "Qwen3.6-Plus",
 }
 
@@ -1248,22 +1251,20 @@ const UPGRADE_NAMES = {
 const UPGRADE_NAMES_ALL_TIERS = {
   "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
   "monkeycode-pro-hy3": "HY3（需 Pro 档）",
-  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "monkeycode-basic-deepseek-flash": "DeepSeek V4.1 Flash 1214",
   "qwen3-6-plus": "Qwen3.6-Plus",
 }
 
 /** 档位过滤开关打开时的旧语义：pro 被档位砍掉、同 base 的积分孪生被隐藏 ⇒ 5 条剩 3 条。 */
 const UPGRADE_NAMES_NARROWED = {
   "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
-  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "monkeycode-basic-deepseek-flash": "DeepSeek V4.1 Flash 1214",
   "qwen3-6-plus": "Qwen3.6-Plus",
 }
 
 const BUILTIN_NAMES = {
-  "deepseek-flash": "DeepSeek-V4.1-Flash",
+  "deepseek-flash": "DeepSeek V4.1 Flash 1214",
   "deepseek-v4-flash": "DeepSeek-V4-Flash",
-  "deepseek-v4-pro": "DeepSeek-V4-Pro",
-  "glm-5": "GLM-5",
 }
 
 /** 旧宿主持久化的 13 条，再加一条当前目录里从未有过的 stale。 */
@@ -1419,7 +1420,7 @@ for (const [siteId, factory] of MONKEYCODE_FACTORIES) {
     })
   })
 
-  test(`目录升级 ${siteId}：无缓存时 builtin 4 条也整体替换旧宿主表`, async () => {
+  test(`目录升级 ${siteId}：无缓存时 builtin 2 条也整体替换旧宿主表`, async () => {
     await withCatalogFixture(siteId, undefined, async () => {
       await assertAuthoritativeReplacement(factory, siteId, BUILTIN_NAMES)
     })

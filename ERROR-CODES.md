@@ -192,7 +192,9 @@ const fail = (controller, error) => {
 node scripts/check-error-codes.mjs <插件目录>
 ```
 
-检查项对应 §4 的 R1–R8，输出：
+检查项对应 §4 的 R1–R9（2026-12-17 重写：R1 不再在 0 个 `errorResponse` 时恒过；
+loader / loader.fetch 可达路径的裸 `throw new Error` 判失败；`new Response` 带 404/401 却缺 code 判失败；
+R5 401 带 `X-Magpie-Sign-In` 或 `signIn`；R7 空泛 message；R9 词表每个 code 至少一条测试提到），输出：
 
 ```
 ✓ R1 每个 errorResponse 都带了 code（12 处）
@@ -201,6 +203,10 @@ node scripts/check-error-codes.mjs <插件目录>
 ```
 
 它是**静态近似**，抓的是形态不是语义；语义最终靠人工评审确认。但形态错了，语义基本也错。
+
+本插件（magpie-monkeycode）的统一错误出口在 `src/monkeycode/error-map.mjs`：
+`classifyUpstreamError` / `mapUpstreamResponse` / `errorResponse` / `upstreamError`；
+loader 前置失败用 `upstreamError(message, { status, code, signIn })`，不裸 throw。
 
 ---
 
@@ -224,3 +230,4 @@ node scripts/check-error-codes.mjs <插件目录>
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v1 | 2026-11-02 | 首版。起因：WPS 灵犀插件把「整轮 310 秒超时」报成 `upstream_error`（502），宿主既不换号也不退避；排查时还发现「不支持的端点」用 404，会被当成模型坏了。 |
+| v1.1 | 2026-12-17 | 词表不变；插件侧 `scripts/check-error-codes.mjs` 重写为真实门禁（R1 零调用失败、R3 loader 裸 throw 失败、404/401 缺 code 失败、补 R5/R7/R9）。 |

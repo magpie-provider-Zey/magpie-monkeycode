@@ -9,8 +9,29 @@ import {
   clockToDeg,
   clockSpread,
   decideDegFromImage,
+  gatewayCandidates,
   resetGatewayCache,
 } from "../src/vision-clock.mjs"
+
+test("网关候选只走 3426 shim（可 env 覆盖），不含 3425 / 8080", () => {
+  const prevGateway = process.env.MAGPIE_GATEWAY_PORT
+  const prevPort = process.env.MAGPIE_PORT
+  delete process.env.MAGPIE_GATEWAY_PORT
+  delete process.env.MAGPIE_PORT
+  try {
+    const candidates = gatewayCandidates()
+    assert.deepEqual(candidates, [3426])
+    assert.equal(candidates.includes(3425), false, "禁止直连 3425")
+    assert.equal(candidates.includes(8080), false)
+    process.env.MAGPIE_GATEWAY_PORT = "3456"
+    assert.deepEqual(gatewayCandidates(), [3456, 3426])
+  } finally {
+    if (prevGateway === undefined) delete process.env.MAGPIE_GATEWAY_PORT
+    else process.env.MAGPIE_GATEWAY_PORT = prevGateway
+    if (prevPort === undefined) delete process.env.MAGPIE_PORT
+    else process.env.MAGPIE_PORT = prevPort
+  }
+})
 
 test("钟点 → 顺时针角度：12 点=0、6 点=180、3 点=270", () => {
   assert.equal(clockToDeg(12), 0)

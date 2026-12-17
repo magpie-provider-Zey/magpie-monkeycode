@@ -394,7 +394,12 @@ oma_…                                             裸 token（缺密钥，请�
 - **负余额**（真机见过 −8.191）不能直接喂进度条：改成 `balance: 0` + `display: "-8.191 积分（已透支）"`。
 - `signIn` 不因 cookie 401 写 `expired`：额度走 cookie、推理走 `oma_`，cookie 失效不影响发消息；标 expired 会把还能用的号判死。
 
-## 5. 签到（PoW）—— 只有 MonkeyCode 两站有
+## 5. 签到（PoW）—— MonkeyCode 两站 + 百智云每日积分
+
+> 2026-12-17 起三站自动签到默认关闭（插件选项 `auto_checkin` 或环境变量 `MAGPIE_MONKEYCODE_AUTO_CHECKIN=1` /
+> `MAGPIE_BAIZHI_AUTO_CHECKIN=1` 开启）；关闭时 `checkin` 返回 `outcome:"inactive"`，不发任何请求。
+> 百智云对应控制台「每日领积分 +100」：默认只走 HTTP 领取链（同一套 PoW + `/api/v1/user/wallet/daily-temporary-credit`）；
+> 无头浏览器领取（`auto_browser_claim`）与点选验证码代解（`captcha_solve`）都是显式 opt-in，默认关闭。
 
 ```
 GET  /api/v1/users/wallet/checkin        → { checked_in }      已签则直接 done，零写请求

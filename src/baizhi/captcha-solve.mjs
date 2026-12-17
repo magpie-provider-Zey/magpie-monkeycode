@@ -160,7 +160,7 @@ export async function solveCaptchaWithVision({
   const model = overrideModel !== undefined ? overrideModel : readVisionModel()
   if (!model) return { ok: false, reason: "no-vision-model" }
   const base = overrideBase || await resolveGatewayBase()
-  if (!base) return { ok: false, reason: "no-gateway", detail: "连不上 magpie 自己的网关（试过 3425/3426/8080）" }
+  if (!base) return { ok: false, reason: "no-gateway", detail: "连不上 magpie 自己的网关（只试 127.0.0.1:3426 shim，可用 MAGPIE_GATEWAY_PORT 覆盖）" }
 
   const body = {
     model,

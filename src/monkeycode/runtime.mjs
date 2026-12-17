@@ -14,6 +14,7 @@
 
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
 import { createUsageCache } from "../usage-cache.mjs"
+import { createRefreshLock } from "../refresh-lock.mjs"
 
 import { SITES } from "../sites.mjs"
 // 出站 UA 的唯一来源（所有打上游的请求共用这一条），见 src/platform-http.mjs 的注释。
@@ -23,6 +24,11 @@ import { profileDirFor, readCookiesSilently, startBrowserLogin } from "../sessio
 // 邀请策略：国内站与百智云共用；国际站不创建、也不读取这个策略。
 import { createInviteStore } from "../invite.mjs"
 import { createInvitePolicy, INVITE_PREFERRED_OPTION } from "../invite-policy.mjs"
+import { AUTO_CHECKIN_OPTION, flagEnabled } from "../options.mjs"
+import { redactText } from "../redact.mjs"
+import { errorResponse, mapUpstreamResponse, upstreamError } from "./error-map.mjs"
+import { rewriteResponseBody } from "./response-echo.mjs"
+import { fetchWithHeaderTimeout, fetchWithRetry, limitsFromEnv } from "./request-gate.mjs"
 
 // 国内站统一走百智云 SSO —— 「复用已登录的百智云」只有这三个入口：
 // 账号库里还有没有没导入过的号 / 导入一个 / 拿一条会话去换 MonkeyCode 账号。
@@ -31,7 +37,7 @@ import { readDesktopBaizhiSession, readDesktopMonkeyCodeSession } from "./deskto
 // 账号库读盘只有一份实现（前缀判据 / 坏库 → ok:false 都在里面），见 provision.mjs。
 import { readProvisionedAccounts } from "./provision.mjs"
 import { loginWithPassword } from "./password-login.mjs"
-import { filterByTier, hideCreditTwins, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
+import { accountKeyOf, filterByTier, hideCreditTwins, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
 // 百智云的两件，只用于回答「窗口里读到的那枚 cookie 算不算登录完成」：
 // BAIZHI 给出控制台的 profile 端点与 cookie 名，fetchProfile 是那个只读查询本身。
 // 它们不碰百智云的推理链路，也不参与国际站的任何判断（国际站不认百智云 SSO）。
@@ -66,7 +72,7 @@ const DUPLICATE_MESSAGE = "这个百智云账号已经开通过 MonkeyCode（同
   + "要加新号，请换一个百智云账号，或用「添加另一个账号」。"
 
 function describeError(error) {
-  return error instanceof Error ? error.message : String(error)
+  return redactText(error instanceof Error ? error.message : String(error))
 }
 
 /**
@@ -170,8 +176,8 @@ const SDK_BY_PROTOCOL = Object.freeze({
  * 绝不发网络请求：magpie 会在登录刚完成时调这个函数，任何网络开销都会变成
  * 「已登录但无法列出它」。
  */
-function configModels(site) {
-  const cached = readCatalog(site.id)
+function configModels(site, { account } = {}) {
+  const cached = readCatalog(site.id, { account })
   if (cached !== undefined && cached.models.length > 0) {
     const out = {}
     // 平台目录给的就是「这个账号能调什么」（按权限 / 订阅过滤过的）。
@@ -218,6 +224,12 @@ function configModels(site) {
       const baseName = prettyModelName(model.name)
       // 只有「全部列出」模式下才需要解释为什么这条不能用 —— 默认模式里不会出现这种条目。
       const marks = blocked ? [`需 ${tierLabelOf(model.apiId)} 档`] : []
+      const reasoning = model.thinking === true
+      const toolcall = model.toolcall !== false
+      const levels = Array.isArray(model.thinkingLevels) ? model.thinkingLevels : []
+      const variants = levels.length > 0
+        ? Object.fromEntries(levels.map((level) => [String(level), {}]))
+        : {}
       out[model.id] = {
         id: model.id,
         name: marks.length === 0 ? baseName : `${baseName}（${marks.join(" · ")}）`,
@@ -231,8 +243,7 @@ function configModels(site) {
         // （官方没有公开倍率表，见 catalog.mjs 的 BASE_INPUT_PRICE 注释）。
         // 价格拿不到就不写这个字段 —— 不编一个数字出来。
         ...(Number(model.price) > 0 ? { rate: Number(model.price) / BASE_INPUT_PRICE } : {}),
-        // 窗口按目录里的值来：anthropic 通道抬到 1M（有实测），Responses 通道照平台值
-        // （没有 1M 证据，报大了上游回 400，而这个 400 在 magpie 里等于「模型不可用」）。
+        // 窗口按目录里的值来：只有 deepseek flash 系列抬到 1M（有实测），其余照平台值。
         limit: {
           // ⚠ 平台没给（0）时**不能**退回 KNOWN_CONTEXT：那条路正是 1M 本身，
           // 等于把上面这句注释反过来做（实测 Responses 条目平台不给 context_limit）。
@@ -243,15 +254,18 @@ function configModels(site) {
         modalities: { input: model.image ? ["text", "image"] : ["text"], output: ["text"] },
         capabilities: {
           temperature: true,
-          reasoning: false,
-          toolcall: true,
+          // 平台 `thinking_enabled` 原值（2026-11-04 样本为 true）；没有该字段按 false。
+          reasoning,
+          // 2026-12-09 实测两站全部可调模型都支持 tools；平台明确 false 才关。
+          toolcall,
           attachment: model.image === true,
           input: { text: true, image: model.image === true, audio: false, video: false, pdf: false },
           output: { text: true, image: false, audio: false, video: false, pdf: false },
           interleaved: false,
         },
         release_date: "",
-        variants: {},
+        // 平台没有下发思考档位时不编（只有上游给了 reasoning_efforts 才列）。
+        variants,
         ...(model.free ? { free: true } : {}),
       }
     }
@@ -334,8 +348,8 @@ function credentialOf(auth) {
  * 用户看到 pro / ultra 条目会问「为什么我点了不行」，答案就是账号档位。
  * 读不到目录就不说条数 —— 不猜。
  */
-function tierCoverageText(site, tier) {
-  const catalog = readCatalog(site.id)
+function tierCoverageText(site, tier, account) {
+  const catalog = readCatalog(site.id, { account })
   if (catalog === undefined || catalog.models.length === 0) return ""
   // 只算「网关真认」的条目 —— 被探测判成 absent 的不该出现在分母里。
   const alive = catalog.models.filter((model) => model.verdict !== "absent")
@@ -356,7 +370,7 @@ function tierCoverageText(site, tier) {
  * 不注入就只能拿真时钟比 —— 固定日期的 fixture 一旦过了那一天就恒为 0，
  * 而这两个用例又会以「读数坏了」的样子红掉）。生产路径不传，行为与以前一致。
  */
-async function readUsage(site, credential, fetchImpl, { now } = {}) {
+async function readUsage(site, credential, fetchImpl, { now, account } = {}) {
   const cookie = cookieOf(credential, site.sessionCookie)
   if (cookie === undefined) {
     return {
@@ -444,7 +458,7 @@ async function readUsage(site, credential, fetchImpl, { now } = {}) {
 
   // 档位行放最前：第一眼要看到「这个号是什么档、目录里够得着几条」，
   // 后面才是额度明细。模型名里的「需 Pro 档」就是靠这一行解释的。
-  const coverage = tierCoverageText(site, plan)
+  const coverage = tierCoverageText(site, plan, account)
   const tierName = plan === undefined ? "档位未知" : `MonkeyCode ${PLAN_LABELS[plan] ?? plan}`
   windows.unshift(usageWindow({
     name: "当前档位",
@@ -533,44 +547,6 @@ async function signInWithBrowser(site, { fetchImpl, signal } = {}) {
 }
 
 /**
- * 把「模型级失败」翻成 404。
- *
- * HOOKS.md 第七节：模型不存在回 **404**（只搁置这个模型），登录被拒才回 401/403
- * （标记**整个账号**，用户要重新登录才能恢复）。MonkeyCode 网关不守这条：
- *   · basic 账号请求 pro 模型        → `403 Forbidden`
- *   · 平台目录列了但没上架的模型      → `502 {"message":"模型不存在或无权访问"}`
- * 原样透传，magpie 会把整个账号当登录失效停掉 —— 点错一个模型就掉登录。
- *
- * 判定原则：**只有确定是凭据/签名问题才让 403 透传**，其余一律当模型级。
- *   · 401                              → 透传（真的登录失效）
- *   · 403 + `invalid ohmyagent request` → 透传（签名/凭据，属于账号级）
- *   · 403 + Forbidden / 模型无权 / 不存在 → 404
- *   · 502 + 模型不存在 / 无权访问        → 404
- *   · 404 / 其它                        → 透传
- *
- * 必须用 `clone()` 读正文：body 只能消费一次，读掉就拿不回给 magpie 了。
- */
-async function modelErrorAs404(response) {
-  if (response.status !== 403 && response.status !== 502) return response
-  let text = ""
-  try {
-    text = await response.clone().text()
-  } catch {
-    return response
-  }
-  if (/invalid ohmyagent request|signature|invalid api key|unauthori[sz]ed/i.test(text)) return response
-  // 只认「模型不存在 / 无权访问」这一族。别加 `|model` 这种宽词：上游 5xx 的正文里
-  // 常有 "model upstream overloaded"，翻成 404 会把「重试就好」说成「模型坏了」
-  // （ERROR-CODES.md R4）。
-  if (/forbidden|no access|无权访问|不存在|not found|model not found/i.test(text)) {
-    const headers = new Headers(response.headers)
-    if (!headers.get("content-type")) headers.set("content-type", "application/json; charset=utf-8")
-    return new Response(text, { status: 404, statusText: "Model Not Available", headers })
-  }
-  return response
-}
-
-/**
  * 造一个站点的插件工厂。
  * @param {typeof SITES[keyof typeof SITES]} site
  */
@@ -578,6 +554,8 @@ export function makePlugin(site) {
   return async (ctx = {}, _options = {}) => {
     // 额度卡片会被频繁刷新：成功 60 秒、失败 5 秒，同 key 并发合并。
     const usageCache = createUsageCache({ ttlMs: 60_000, failTtlMs: 5_000 })
+    // 同账号并发签到只跑一条链；不回放，后续调用重新读幂等状态。
+    const checkinLock = createRefreshLock({ replayMs: 0 })
     // 只有国内站创建邀请策略；国际站既不声明开关，也不读账号库或邀请文件。
     const invitePolicy = site.id === "monkeycode"
       ? createInvitePolicy({
@@ -616,9 +594,11 @@ export function makePlugin(site) {
       // ── ⑦ 每账号的模型目录 ─────────────────────────────────────────
       provider: {
         id: site.id,
-        async models(provider) {
+        async models(provider, { auth } = {}) {
           // 网关没有远端目录（GET /v1/models 实测 405），这个静态表就是全量事实。
-          return configModels(site)
+          const credential = credentialOf(auth)
+          const account = credential === undefined ? undefined : accountKeyOf({ credential })
+          return configModels(site, { account })
         },
       },
 
@@ -628,7 +608,10 @@ export function makePlugin(site) {
         icon: site.icon,
         maxConcurrency: 4,
         refreshLead: 5 * 60_000,
-        ...(site.id === "monkeycode" ? { options: [{ ...INVITE_PREFERRED_OPTION }] } : {}),
+        options: [
+          ...(site.id === "monkeycode" ? [{ ...INVITE_PREFERRED_OPTION }] : []),
+          { ...AUTO_CHECKIN_OPTION },
+        ],
 
         methods: [
           // 国内站（monkeycode）只剩**一条**登录路 —— 「用百智云账号开通」（见下面的 SSO 方法）。
@@ -1007,9 +990,10 @@ export function makePlugin(site) {
             // 否则用户看到的是每个请求 403 invalid ohmyagent request，无从下手。
             const raw = auth?.type === "api" ? auth.key : auth?.access
             if (typeof raw === "string" && raw.trim().length > 0) {
-              throw new Error(
+              throw upstreamError(
                 `${site.displayName}: 凭据缺少 signing_secret（网关签名密钥），每个请求都会被 403。`
                 + `请重新登录：${reloginHint(site)}`,
+                { status: 401, code: "session_expired", signIn: "expired" },
               )
             }
             return {}
@@ -1023,7 +1007,13 @@ export function makePlugin(site) {
             async fetch(input, init) {
               const stored = await getAuth()
               const credential = credentialOf(stored)
-              if (credential === undefined) throw new Error(`${site.displayName} 未登录或 Key 不完整`)
+              if (credential === undefined) {
+                throw upstreamError(`${site.displayName} 未登录或 Key 不完整`, {
+                  status: 401,
+                  code: "sign_in_required",
+                  signIn: "expired",
+                })
+              }
 
               const request = input instanceof Request ? input : null
               const url = typeof input === "string"
@@ -1043,7 +1033,18 @@ export function makePlugin(site) {
               let body = init?.body
               // ⚠ 用 clone() 读文本，绝不能直接消费原 body 流。
               if (body === undefined && request) body = await request.clone().text()
-              let text = typeof body === "string" ? body : undefined
+              // init.body 有时不是字符串而是 bytes（Uint8Array / Buffer / ArrayBuffer）：
+              // 先按 UTF-8 解码，后面的 model 映射与 system 兜底才能按最终文本改写，
+              // 签名也按这份文本算（不解码 = 签名按空 prompt 算，上游回 403）。
+              // 改写时 body 换成新的字符串；未改写时原样发送原 bytes。
+              let text
+              if (typeof body === "string") {
+                text = body
+              } else if (body instanceof ArrayBuffer) {
+                text = new TextDecoder().decode(new Uint8Array(body))
+              } else if (ArrayBuffer.isView(body)) {
+                text = new TextDecoder().decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength))
+              }
 
               // ── 把 magpie 的模型 id 换回上游认得的那串 ──────────────────
               //
@@ -1058,9 +1059,15 @@ export function makePlugin(site) {
               // 所以这一层必须换回来。映射来源就是目录缓存（`id → apiId`）。
               // 换完**再**补 system、**再**算签名：签名覆盖的是 prompt（system），
               // 与 model 无关，但顺序上仍以「最终要发出去的 body」为准最稳。
+              let requestedModel = ""
+              let sentModel
+              let wantsStream = false
+              let catalogModels = []
               if (text !== undefined) {
                 const byId = new Map()
-                const catalog = readCatalog(site.id)
+                const account = accountKeyOf({ credential })
+                const catalog = readCatalog(site.id, { account })
+                catalogModels = catalog?.models ?? []
                 if (catalog !== undefined && catalog.models.length > 0) {
                   for (const model of catalog.models) byId.set(model.id, model.apiId)
                 }
@@ -1072,9 +1079,13 @@ export function makePlugin(site) {
                 try {
                   const parsed = JSON.parse(text)
                   const key = typeof parsed.model === "string" ? parsed.model : ""
+                  requestedModel = key
+                  wantsStream = parsed.stream === true
                   const mapped = byId.get(key)
-                  if (mapped !== undefined && mapped !== key && mapped.length > 0) {
-                    parsed.model = mapped
+                  const nextModel = mapped !== undefined && mapped.length > 0 ? mapped : key
+                  sentModel = nextModel
+                  if (nextModel !== key) {
+                    parsed.model = nextModel
                     text = JSON.stringify(parsed)
                     body = text
                   }
@@ -1111,14 +1122,37 @@ export function makePlugin(site) {
               const extra = gatewayHeaders(credential, { body: text })
               for (const [name, value] of Object.entries(extra)) headers.set(name, value)
 
-              const response = await fetch(url, {
+              const limits = limitsFromEnv()
+              const outerSignal = init?.signal ?? request?.signal ?? undefined
+              const doFetch = () => fetchWithHeaderTimeout(fetch, url, {
                 method: init?.method ?? request?.method ?? "POST",
                 headers,
                 body,
-                signal: init?.signal ?? request?.signal ?? AbortSignal.timeout(300_000),
-              })
+              }, { headerTimeoutMs: limits.headerTimeoutMs, signal: outerSignal })
+              let response
+              try {
+                response = await fetchWithRetry(doFetch, {
+                  signal: outerSignal,
+                  retryAfterCapMs: limits.retryAfterCapMs,
+                })
+              } catch (error) {
+                if (outerSignal?.aborted || error?.name === "AbortError") throw error
+                if (error?.status && error?.code) {
+                  return errorResponse(error.status, error.code, error.message, error.headers ?? {})
+                }
+                return errorResponse(502, "upstream_error", `上游请求失败：${redactText(error?.message ?? error)}`)
+              }
 
-              return await modelErrorAs404(response)
+              if (!response.ok) return await mapUpstreamResponse(response)
+              return await rewriteResponseBody(response, {
+                requestedModel,
+                sentModel,
+                catalogModels,
+                needsDone: !/\/messages\/?(\?|$)/.test(url),
+                wantsStream,
+                idleTimeoutMs: limits.idleTimeoutMs,
+                signal: outerSignal,
+              })
             },
           }
         },
@@ -1128,27 +1162,33 @@ export function makePlugin(site) {
           const auth = await getAuth()
           const credential = credentialOf(auth)
           if (credential === undefined) return { error: "未登录", windows: [] }
-          // 目录过期就后台刷一次（不 await：额度卡片的响应不能被目录拖慢）。
-          // **不带凭据、不探测** —— 平台清单本身就是「这个账号能调什么」，
-          // 再拿 max_tokens:1 的探测筛一遍只会误杀能用的模型（见 catalog.mjs）。
-          if (isStale(readCatalog(site.id)) && credential.session_cookie !== undefined) {
-            // 沿用同一套口径：先推档位，再按档位收窄，否则刷新一次又变回「四类混列」。
-            // credential 一起传进去 —— 刷新要顺手做一次可用性探测，
-            // 把「平台列了但网关不认」的条目标成 absent（见 catalog.mjs 的 probeVerdict）。
-            resolveTier(credential.session_cookie, site)
-              .then((tier) => refreshCatalog(credential.session_cookie, site, { tier, credential }))
-              .catch(() => {})
-          }
+          const account = accountKeyOf({ credential })
           const key = credential.user_id ?? credential.access_token
           try {
-            return await usageCache.read(`${site.id}\n${key}`, () => readUsage(site, credential))
+            return await usageCache.read(`${site.id}\n${key}`, async () => {
+              // 目录过期就后台刷一次（不 await：额度卡片的响应不能被目录拖慢）。
+              // 放在 usageCache.read 的 compute 里：同账号并发只跑一次 compute，
+              // 再由 catalog 的 single-flight 按账号合并（见 catalog.mjs）。
+              if (isStale(readCatalog(site.id, { account })) && credential.session_cookie !== undefined) {
+                resolveTier(credential.session_cookie, site)
+                  .then((tier) => refreshCatalog(credential.session_cookie, site, { tier, credential, account }))
+                  .catch(() => {})
+              }
+              return readUsage(site, credential, undefined, { account })
+            })
           } catch (error) {
-            return { error: String(error?.message ?? error), windows: [] }
+            return { error: redactText(error?.message ?? error), windows: [] }
           }
         },
 
         // ── ⑥ 签到 ───────────────────────────────────────────────────
         async checkin(getAuth) {
+          if (!flagEnabled(ctx, site.id, "auto_checkin", "MAGPIE_MONKEYCODE_AUTO_CHECKIN")) {
+            return {
+              outcome: "inactive",
+              message: "自动签到默认关闭；请在插件选项开启 auto_checkin（或设环境变量 MAGPIE_MONKEYCODE_AUTO_CHECKIN=1）",
+            }
+          }
           const auth = await getAuth()
           const credential = credentialOf(auth)
           if (credential === undefined) return { outcome: "failed", message: "未登录" }
@@ -1158,27 +1198,32 @@ export function makePlugin(site) {
               message: `签到只认网页登录态：${reloginHint(site)}`,
             }
           }
-          const result = await claimCheckin(credential, site)
-          if (result.kind === "already-claimed") {
-            // 带上当天实际到账的积分：国际站会显示「+100」，国内站以前什么都不显示，
-            // 让人以为国内站不给积分（实际两站都给 100，见 credits.mjs 的实测记录）。
-            return {
-              outcome: "done",
-              ...(result.credit ? { credit: result.credit } : {}),
-              message: result.message ?? "今天已经签到过了",
+          const identity = credential.user_id ?? credential.access_token
+          return await checkinLock.run(`${site.id}\n${identity}`, async () => {
+            const result = await claimCheckin(credential, site)
+            if (result.kind === "already-claimed") {
+              // 带上当天实际到账的积分：国际站会显示「+100」，国内站以前什么都不显示，
+              // 让人以为国内站不给积分（实际两站都给 100，见 credits.mjs 的实测记录）。
+              return {
+                outcome: "done",
+                ...(result.credit ? { credit: result.credit } : {}),
+                message: redactText(result.message ?? "今天已经签到过了"),
+              }
             }
-          }
-          // 验证题形态变了（题面不认识 / 参数越界 / 预算打穿）→ captcha：
-          // 让用户去官方页面手动签，而不是反复重试一个解不开的题。
-          if (result.kind === "captcha") return { outcome: "captcha", message: result.message ?? "厂商要求验证码，请到官方页面手动签到" }
-          if (result.kind === "claimed") {
-            return {
-              outcome: "claimed",
-              ...(result.credit ? { credit: result.credit } : {}),
-              message: result.message ?? (result.credit ? `签到成功 +${result.credit} 积分` : "签到成功"),
+            // 验证题形态变了（题面不认识 / 参数越界 / 预算打穿）→ captcha：
+            // 让用户去官方页面手动签，而不是反复重试一个解不开的题。
+            if (result.kind === "captcha") {
+              return { outcome: "captcha", message: redactText(result.message ?? "厂商要求验证码，请到官方页面手动签到") }
             }
-          }
-          return { outcome: "failed", message: result.message ?? "签到失败" }
+            if (result.kind === "claimed") {
+              return {
+                outcome: "claimed",
+                ...(result.credit ? { credit: result.credit } : {}),
+                message: redactText(result.message ?? (result.credit ? `签到成功 +${result.credit} 积分` : "签到成功")),
+              }
+            }
+            return { outcome: "failed", message: redactText(result.message ?? "签到失败") }
+          })
         },
       },
     }

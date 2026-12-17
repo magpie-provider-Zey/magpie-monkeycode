@@ -12,35 +12,30 @@
 
 import { MONKEYCODE_ICON } from "./monkeycode-icon.mjs"
 
-// 网关内置目录 —— 也是唯一的目录来源（GET /v1/models 实测 405，没有远端列表）。
+// 网关内置目录 —— 兜底快照（GET /v1/models 实测 405，没有远端列表；真实目录是登录后
+// 平台下发的 `GET /api/v1/users/models`，缓存在 catalog.mjs）。
 //
-// 命名规律：
-// - 带 monkeycode-basic/ pro/ ultra/ 前缀 ⇒ 走每日额度，前缀即订阅档位；
-//   basic 账号请求 pro/ultra 前缀 ⇒ 403。
-// - 不带前缀 ⇒ 直接扣积分。
+// 命名规律（2026-12-17 口径）：
+// - 平台原值带 `monkeycode-basic/` / `pro/` / `ultra/` 前缀：前缀是订阅档位（权限），
+//   不是三块独立额度池；basic 账号请求 pro / ultra 前缀会被上游 403。
+// - 请求体里的 `model` 必须是平台原值（apiId），裸名 / slug / UUID 都会 403。
+// - 显示名只说模型是什么；计费方式由 magpie 的倍率徽章表达，不再往名字里写后缀。
 //
-// contextWindow 的声明策略照抄上游：只有 deepseek 系有实测证据（服务端 400
-// 原文 "maximum context length is 1048576 tokens"），glm-5 没有证据 ——
-// 未知就省略，省略比谎报更安全（窗口会被 agent 拿去算压缩阈值）。
+// contextWindow：只有实测过 1M 的 deepseek flash 系列声明 1,048,576
+// （服务端 400 原文 "maximum context length is 1048576 tokens"）；其余模型照平台值或
+// 模型库查表，不编造（窗口会被 agent 拿去算压缩阈值）。
 const DEEPSEEK_CONTEXT = 1_048_576
 
 /**
- * [magpie 的 id, 显示名, 上下文窗口（undefined = 不声明）, 上游 id（与 id 不同时才写）]
+ * [magpie 的 id, 显示名, 上下文窗口（undefined = 不声明）, 上游 id（平台原值）]
  *
- * ⚠ 这里只是**兜底快照**。真正该列的是「这个账号当前能调什么」，来源是登录后
- * `GET /api/v1/users/models` 的返回值（平台按账号权限 / 订阅给清单，2026-11-04
- * 国际站实测只回 4 条，而不是全站的 45 条）。快照只在「还没登录 / 目录一次都
- * 没拉到」时顶上，所以**刻意不带档位前缀**：
- *
- * - 带 `monkeycode-basic/` `monkeycode-pro/` `monkeycode-ultra/` 的是**同一个模型
- *   在不同额度池**里的各一条；把三档全写进兜底，basic 账号会看到一堆自己调不了的
- *   ultra 条目（2026-11-04 用户反馈：「basic 额度 pro 额度 ultra 额度还有积分计费，
- *   怎么这么多，直接捕获账号当前可用的模型就行了」）；
- * - 不带前缀的直接扣积分，是任何账号都能走的兜底口径。
- *
- * 显示名的口径是「<上游模型名> · <计费方式>」：无前缀一律 `· 积分`，带档位前缀一律
- * `· 每日额度`（判据见 docs/monkeycode-model-billing.md §4）。**同一个模型在两处的名字
- * 只许差这个后缀** —— 用户要能一眼看出「哪条走每日额度、哪条扣积分」，改前缀不改名字。
+ * ⚠ 这里只是**兜底快照**，只在「还没登录 / 目录一次都没拉到」时顶上：
+ * - 只保留 2026-12-15 审计与实测仍可用的两条 deepseek flash 系列；
+ *   `glm-5` 与 `deepseek-v4-pro` 探为 absent，已移出兜底；
+ * - `apiId` 用平台原值（带 basic 档位前缀）：任何档位账号都能走 basic 前缀，
+ *   而 loader 需要它把 magpie 的 slug 换回上游认得的那串（否则 403）；
+ * - 上下文统一按现行 catalog 口径：仅 deepseek flash 系列 1M；
+ * - 显示名与 catalog.mjs 的 DISPLAY_NAME_OVERRIDES 对齐（deepseek-flash = 1214）。
  *
  * ⚠ **magpie 的模型 id 里不能出现 `/`**（2026-11-03 真机踩到）：magpie 把
  * `<a>/<b>` 读成「provider a 的模型 b」，于是 `monkeycode-basic/deepseek-flash`
@@ -49,10 +44,8 @@ const DEEPSEEK_CONTEXT = 1_048_576
  * 无法列出它」）。所以 magpie 里用连字符压平的 id，上游真实 id 交给 `apiId`。
  */
 const MODELS = [
-  ["deepseek-flash", "DeepSeek-V4.1-Flash", DEEPSEEK_CONTEXT],
-  ["deepseek-v4-flash", "DeepSeek-V4-Flash", DEEPSEEK_CONTEXT],
-  ["deepseek-v4-pro", "DeepSeek-V4-Pro", DEEPSEEK_CONTEXT],
-  ["glm-5", "GLM-5", undefined],
+  ["deepseek-flash", "DeepSeek V4.1 Flash 1214", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-flash"],
+  ["deepseek-v4-flash", "DeepSeek-V4-Flash", DEEPSEEK_CONTEXT, "monkeycode-basic/deepseek-v4-flash"],
 ]
 
 /** 单次输出上限（Anthropic max_tokens 的默认值，上游实测可到 100000）。 */
