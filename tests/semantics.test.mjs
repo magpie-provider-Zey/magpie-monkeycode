@@ -181,10 +181,14 @@ test("quota: text-only 窗口必须显式声明，且必须有 display", () => {
   assert.throws(() => usageWindow({ name: "积分", textOnly: true, display: "x", used: 5 }), /不能再给/)
 })
 
-test("quota: aside 窗口不许给 amount/limit（分母是余额本身 ⇒ 永远剩余 100%）", () => {
-  assert.throws(() => usageWindow({ name: "赠送", amount: 50, limit: 100, aside: true }), /假占比|剩余 100%/);
-  const w = usageWindow({ name: "赠送", used: 0, aside: true, display: "5,500" })
+test("quota: aside 窗口可带 amount/limit 画卡片进度条，但仍标 aside 不进路由", () => {
+  const w = usageWindow({ name: "今日消耗", amount: 50, limit: 100, aside: true, unit: "积分" })
   assert.equal(w.aside, true)
+  assert.equal(w.used, 50)
+  assert.equal(w.amount, 50)
+  assert.equal(w.limit, 100)
+  const text = usageWindow({ name: "赠送", used: 0, aside: true, display: "5,500" })
+  assert.equal(text.aside, true)
 })
 
 test("quota: 所有窗口都不参与路由 → 抛（这个号在路由里等于不存在）", () => {

@@ -236,6 +236,7 @@ test("readUsage：成功时追加数量型的「今日消耗」——已用 = �
   assert.ok(today, "读成功就必须有「今日消耗」")
   // 用户要的是「x / y 积分 · 剩余 z%」那种进度条，所以是数量型窗口，不再是纯文字。
   assert.equal(today.textOnly, undefined, "有占比的窗口不能带 textOnly")
+  assert.equal(today.aside, true, "今日消耗只上卡片画进度条，路由不能读它")
   assert.equal(today.amount, 98.914, "已用 = 今日已扣积分")
   assert.ok(Math.abs(today.limit - 111.414) < 1e-6, `分母 = 余额 12.5 + 今日 98.914，收到 ${today.limit}`)
   assert.equal(today.unit, "积分")
@@ -268,6 +269,24 @@ test("readUsage：余额透支时今日消耗退回纯文字（没有合法分�
   const today = usage.windows.find((w) => w.name === "今日消耗")
   assert.equal(today.textOnly, true, "分母 ≤ 0 时不许编一个分母出来")
   assert.equal(today.display, "5 积分 / 1 次调用")
+})
+
+test("readUsage：余额透支但今日消耗大于透支额时仍不画条（余额 ≤ 0 就没有合法分母）", async () => {
+  // 2026-12-21 线上形态：monkeycodeintl balance=-36.684、今日已扣 1061.852，池子算出来仍为正。
+  const overdrawn = { balance: -36_684, daily_token_balance: 0, daily_token_limit: 0 }
+  const { fetchImpl } = platformFetch({
+    pages: [pageBody([record(TODAY + 3600, 1_061_852, "model_consumption")])],
+    wallet: overdrawn,
+  })
+  const usage = await readUsage(site, credential, fetchImpl, { now })
+  assert.equal(usage.error, undefined)
+  const today = usage.windows.find((w) => w.name === "今日消耗")
+  assert.equal(today.textOnly, true, "余额 ≤ 0 时即使池子 > 0 也退回纯文字")
+  assert.equal(today.aside, undefined)
+  assert.match(today.display, /1061\.852 积分 \/ 1 次调用/)
+  const credit = usage.windows.find((w) => w.name === "积分余额")
+  assert.equal(credit.balance, 0, "钱包余额仍是 0，路由判已用完")
+  assert.match(credit.balanceText, /-36\.684 积分（已透支）/)
 })
 
 test("readUsage：数字格式（98.79 积分 / 36 次调用在余额透支时仍照实说）", async () => {

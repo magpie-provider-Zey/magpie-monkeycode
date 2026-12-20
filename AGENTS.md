@@ -383,7 +383,7 @@ node scripts/probe-vision.mjs <provider/model> …
 | 写法 | 不拦的后果 | 构造器的行为 |
 |---|---|---|
 | 缺 `used`（且没有 amount/limit） | 窗口判成 `Text`，**路由不计入** ⇒ 一条不剩时该号在路由里不存在（坑 24） | 抛，要 text-only 必须显式 `textOnly: true` |
-| `aside: true` 又给 `amount`/`limit` | 分母就是余额本身，算出来永远「剩余 100%」—— 看着漂亮、含义是错的 | 抛 |
+| `aside: true` 又给 `amount`/`limit` | 允许：窗口仍不参与路由，只用于卡片进度条；分母必须是真实口径（如余额 + 今日已扣），不能拿余额本身当分母造假占比 | 通过（`usage()` 路由跳过） |
 | 钱包型（`balance`）又给 `used` | 被当占比读，余额显示错 | 抛 |
 | `resetsAt` 塞厂商原样时间 | 解析失败，整条窗口被丢掉（坑 22） | 抛 |
 | 所有窗口都是 `aside` / `textOnly` | 路由一条都不读 ⇒ 这个号在路由页「剩余额度未知」且排在已知账号之后 | `usage()` 抛 |

@@ -465,10 +465,13 @@ async function readUsage(site, credential, fetchImpl, { now, account } = {}) {
     name: "积分余额",
     balance: negative ? 0 : wallet.balance,
     unit: "积分",
-    ...(negative ? { display: `${wallet.balance} 积分（已透支）` } : {}),
+    ...(negative ? {
+      display: `${wallet.balance} 积分（已透支）`,
+      balanceText: `${wallet.balance} 积分（已透支）`,
+    } : {}),
   }))
   // 今日消耗：今天扣了多少积分、多少次调用（与百智云同名窗口同一格式）。
-  // textOnly：这是「今天花了多少」，不是额度 —— 给不出占比，也不该参与路由排序。
+  // aside：这是「今天花了多少」，不是额度 —— 进度条只上卡片，路由从不读它。
   // 只有读成功才画（0 也照画：「今天还没花」本身就是有用的信息）；失败静默跳过，
   // 绝不让一条附加读数把整张额度卡片变成错误。
   if (todaySpend.ok) {
@@ -476,13 +479,15 @@ async function readUsage(site, credential, fetchImpl, { now, account } = {}) {
     // 用户要的是「今日消耗 x / y 积分 · 剩余 z%」那种进度条。
     // 平台**不下发**「总额度」，所以分母只能取「当前余额 + 今日已扣」= 今天开始时的池子，
     // 已用 = 今日已扣。这条口径要写在这里，别让人以为是平台给的总量。
+    // 余额必须为正：透支（余额 ≤ 0）时池子分母不合法，退回纯文字。
     const pool = Number(credit) + Number(wallet.balance)
-    if (Number.isFinite(pool) && pool > 0) {
+    if (Number.isFinite(wallet.balance) && wallet.balance > 0 && Number.isFinite(pool) && pool > 0) {
       windows.push(usageWindow({
         name: "今日消耗",
         amount: credit,
         limit: pool,
         unit: "积分",
+        aside: true,
       }))
     } else {
       // 余额 ≤ 0（透支过）时没有合法分母 —— 退回纯文字，不为画条编一个分母。

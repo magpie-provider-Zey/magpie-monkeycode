@@ -117,14 +117,8 @@ export function usageWindow(w = {}) {
   }
 
   // ── aside 窗口：路由从不读它，只上卡片（官方 #468 结论）──────────────
-  // 但给 amount/limit 会算出「假占比」：分母就是余额本身，永远显示剩余 100%。
-  if (out.aside === true && (out.amount !== undefined || out.limit !== undefined)) {
-    throw new QuotaShapeError(
-      `${who}: aside: true 的窗口不要给 amount/limit —— ` +
-      `aside 表示「用光也不停账号」，本来就没有上限；拿余额当分母算出来永远是「剩余 100%」` +
-      `（看着漂亮、含义是错的）。只想展示文字就只给 display；真要占比就别标 aside`,
-    )
-  }
+  // 可以带 amount/limit/used 给卡片画进度条，但调用方必须保证分母是真实口径（例如
+  // 今日消耗用「余额 + 今日已扣」）；不要把余额本身当分母造出假的「剩余 100%」。 ──
 
   // ── ③ 钱包型：只有余额，没有上限 ────────────────────────────────────
   if (isWallet) {

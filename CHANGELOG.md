@@ -3,6 +3,24 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-21 额度窗口路由与透支显示
+
+**改了什么**
+
+- **「今日消耗」进度条标 `aside: true`**：只上卡片，路由不再读它（此前 amount/limit 被当成可路由窗口，monkeycode 的 pace 被拉到 0.31 档，排在 lobsterai / raccoon / workbuddy 之后）；`src/quota.mjs` 放行 aside + amount/limit（仍不进路由，分母必须真实）。
+- **余额透支时「今日消耗」退回纯文字**：条件从 `pool > 0` 收紧为 `wallet.balance > 0 && pool > 0`，余额 -36.684 + 今日 1061.852 不再画 103.58% 假进度条。
+- **透支钱包补 `balanceText`**：`积分余额` 窗口在负余额时写 `balanceText: "-36.684 积分（已透支）"`（宿主钱包卡片读 balanceText，不读 display，此前只显示「剩余 0 积分」）；`balance` 仍为 0 供路由判已用完。
+- **测试与文档**：`tests/today-spend.test.mjs` 新增加透支额仍回落文字、balanceText 断言；`tests/semantics.test.mjs` 更新 aside 窗口规则；`docs/internals.md` / `AGENTS.md` / `HOOKS.md` 同步。
+
+**怎么验证**
+
+- `node --test`：592 tests，592 pass / 0 fail（exit 0）。
+- `node scripts/check.mjs`：通过 49 · 警告 1 · 失败 0（exit 0）。
+
+**未验证**
+
+- 未重载插件、未发真实上游请求；GUI 卡片对 `balanceText` 与 aside 进度条的最终渲染未目检。
+
 ## 0.2.56-dev（未发布）— 2026-12-18 百智云 DeepSeek 版本对齐
 
 **改了什么**
