@@ -153,3 +153,60 @@ test("bytes body（Uint8Array / Buffer / ArrayBuffer）先按 UTF-8 解码再映
     assert.equal(signature, expected, `${label}: 签名按解码后的 prompt 计算`)
   }
 })
+
+test("请求体带 output_config（ZCode / Claude 系客户端）：发出去之前剥掉，其余字段原样保留", async () => {
+  const captured = await send({
+    model: "deepseek-v4.1-flash-1214",
+    max_tokens: 32,
+    temperature: 0.2,
+    top_p: 0.9,
+    stream: true,
+    thinking: { type: "enabled", budget_tokens: 4096 },
+    output_config: { effort: "high" },
+    metadata: { user_id: "u-1" },
+    stop_sequences: ["END"],
+    messages: [{ role: "user", content: "hi" }],
+  })
+  const sent = JSON.parse(captured.body)
+  assert.equal("output_config" in sent, false, "网关不认的 output_config 必须剥掉")
+  assert.equal(sent.model, "monkeycode-basic/deepseek-flash")
+  assert.equal(sent.max_tokens, 32)
+  assert.equal(sent.temperature, 0.2)
+  assert.equal(sent.top_p, 0.9)
+  assert.equal(sent.stream, true)
+  assert.deepEqual(sent.thinking, { type: "enabled", budget_tokens: 4096 })
+  assert.deepEqual(sent.metadata, { user_id: "u-1" })
+  assert.deepEqual(sent.stop_sequences, ["END"])
+  assert.deepEqual(sent.messages, [{ role: "user", content: "hi" }])
+  // 剥字段后 body 变了，签名必须按最终 body 重算。
+  const headers = captured.headers instanceof Headers ? Object.fromEntries(captured.headers) : captured.headers
+  const signature = headers["x-ohmyagent-signature"] ?? headers["X-OhmyAgent-Signature"]
+  const { createHmac } = await import("node:crypto")
+  const expected = "v1=" + createHmac("sha256", "secret-secret-secret").update(sent.system, "utf8").digest("hex")
+  assert.equal(signature, expected)
+})
+
+test("只有 output_config、model 本来就是上行原值：仍剥掉并重新序列化，不依赖 model 改写", async () => {
+  const captured = await send({
+    model: "monkeycode-basic/deepseek-flash",
+    system: "提示",
+    max_tokens: 8,
+    output_config: { effort: "medium" },
+    messages: [{ role: "user", content: "hi" }],
+  })
+  const sent = JSON.parse(captured.body)
+  assert.equal("output_config" in sent, false)
+  assert.equal(sent.model, "monkeycode-basic/deepseek-flash")
+  assert.equal(sent.system, "提示")
+})
+
+test("没有 output_config 的请求：body 不被无谓重写", async () => {
+  const raw = JSON.stringify({
+    model: "monkeycode-basic/deepseek-flash",
+    system: "提示",
+    max_tokens: 8,
+    messages: [{ role: "user", content: "hi" }],
+  })
+  const captured = await send(raw)
+  assert.equal(captured.body, raw, "没有命中要改的字段时保持原字符串引用")
+})

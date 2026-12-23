@@ -3,6 +3,24 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-24 MonkeyCode 网关剥 output_config、手机号登录识别人机验证
+
+**改了什么**
+
+- **MonkeyCode loader 剥掉网关不认的 `output_config`**：ZCode 等 Anthropic 协议客户端带的 `output_config`（如 `{effort:"high"}`）会被 MonkeyCode 网关拒绝（社区记录回 502）；`src/monkeycode/runtime.mjs` 在发请求前删掉这个顶层字段并重算签名，`model`、`thinking`、`tools`、`messages`、`max_tokens`、`temperature`、`top_p`、`stop_sequences`、`metadata` 等核心参数原样保留；没有该字段的请求体不被重写。
+- **`sendPhoneCode` / `loginWithPhoneCode` 识别人机验证**：上游回 `code:0` 但带 `captcha_required:true` 或 `captcha` 字段（对象或布尔，顶层或 `data` 里）时，不再误报成功，改为返回 `ok:false` 并提示到百智云控制台完成验证/登录；`loginWithPhoneCode` 同场景不会把响应里的 `data.token` 当会话。
+- **测试**：`tests/loader-model-map.test.mjs` 新增 `output_config` 被剥掉且其余字段保留、上行 model 原值时仍剥、无字段时 body 不重写；`tests/baizhi-phone-login.test.mjs` 新增发码/登录在人机验证时的失败与 `captcha:false` 放行用例。
+
+**怎么验证**
+
+- `node --test`：600 tests，600 pass / 0 fail（exit 0）。
+- `node scripts/check.mjs`：通过 49 · 警告 1 · 失败 0（exit 0）。
+
+**未验证**
+
+- 未向 MonkeyCode 网关发真实请求验证 `output_config` 被拒的原文；剥字段依据社区补丁记录与上游协议推断。
+- 手机号验证码登录无面板入口，只在模块单测验证。
+
 ## 0.2.56-dev（未发布）— 2026-12-21 额度窗口路由与透支显示
 
 **改了什么**

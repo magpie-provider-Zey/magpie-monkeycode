@@ -154,6 +154,33 @@ import { FALLBACK_SYSTEM, gatewayHeaders, isUsableCredential, parseBodyQuietly, 
 const SDK = "@ai-sdk/anthropic"
 
 /**
+ * MonkeyCode 网关不认的请求体顶层字段（Anthropic Messages 的可选字段，有的客户端会带）。
+ *
+ * `output_config`：ZCode / Claude 系客户端走 Anthropic 协议时会带 `{"effort": …}`。
+ * 网关对它不认（社区补丁记录 ZCode 调 MonkeyCode 回 502，剥掉后 200）；MonkeyCode
+ * 的思考程度不靠它，剥掉不影响核心参数。
+ *
+ * 新增字段前要有上游拒绝的证据（报错原文或社区补丁记录），别凭印象加。
+ */
+const GATEWAY_UNSUPPORTED_FIELDS = Object.freeze(["output_config"])
+
+/**
+ * 把 `GATEWAY_UNSUPPORTED_FIELDS` 从解析后的请求体里剥掉，返回剥掉了几个字段。
+ * 非对象 / 数组不动；只删顶层自有键，不改其它字段。
+ */
+function stripGatewayUnsupportedFields(parsed) {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return 0
+  let removed = 0
+  for (const field of GATEWAY_UNSUPPORTED_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(parsed, field)) {
+      delete parsed[field]
+      removed += 1
+    }
+  }
+  return removed
+}
+
+/**
  * 协议 → 宿主该用的 SDK 包名。**model.api.npm 决定请求路径**（magpie 按 SDK 拼 URL）：
  *   @ai-sdk/anthropic        → `<url>/messages`
  *   @ai-sdk/openai           → `<url>/responses`
@@ -1167,8 +1194,14 @@ export function makePlugin(site) {
                     ?? publicByApiId.get(key)
                     ?? publicByApiId.get(nextModel)
                     ?? canonicalPublicId(key, nextModel)
+                  let changed = false
                   if (nextModel !== key) {
                     parsed.model = nextModel
+                    changed = true
+                  }
+                  // 网关不认的顶层字段（如 `output_config`）发出去之前剥掉，核心参数不动。
+                  if (stripGatewayUnsupportedFields(parsed) > 0) changed = true
+                  if (changed) {
                     text = JSON.stringify(parsed)
                     body = text
                   }

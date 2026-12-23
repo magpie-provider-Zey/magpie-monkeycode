@@ -95,3 +95,54 @@ test("走的是主站 origin（loginUrl 的），不是模型网关", async () =
   await sendPhoneCode({ phone: "10000000000", site: { ...SITE, loginUrl: "https://console.example.org/console/" }, fetchImpl: impl })
   assert.equal(calls[0].url, "https://console.example.org/api/v1/user/phone_code")
 })
+
+test("发码回 code=0 但 captcha_required:true → 需人机验证的失败，不是 ok:true", async () => {
+  const { impl } = makeFetch(() => ({ json: { code: 0, message: "success", captcha_required: true } }))
+  const result = await sendPhoneCode({ phone: "10000000000", site: SITE, fetchImpl: impl })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /人机验证/)
+})
+
+test("发码回 code=0 但带 captcha 对象或布尔 → 需人机验证的失败", async () => {
+  for (const payload of [
+    { code: 0, captcha: { id: "c-1", master_image: "x", width: 300, height: 300 } },
+    { code: 0, captcha: true },
+    { code: 0, data: { captcha_required: true } },
+  ]) {
+    const { impl } = makeFetch(() => ({ json: payload }))
+    const result = await sendPhoneCode({ phone: "10000000000", site: SITE, fetchImpl: impl })
+    assert.equal(result.ok, false, JSON.stringify(payload))
+    assert.match(result.error, /人机验证/)
+  }
+})
+
+test("登录回 code=0 但 captcha_required:true → 失败，绝不拿响应里的 token 当会话", async () => {
+  const { impl } = makeFetch(() => ({
+    json: { code: 0, captcha_required: true, data: { token: "not-a-session" } },
+  }))
+  const result = await loginWithPhoneCode({ phone: "10000000000", code: "123456", site: SITE, fetchImpl: impl })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /人机验证/)
+  assert.equal(result.cookie, undefined)
+})
+
+test("登录回 code=0 但带 captcha 字段 → 失败，有 Set-Cookie 也不算成功", async () => {
+  const { impl } = makeFetch(() => ({
+    json: { code: 0, captcha: { id: "c-2", width: 300, height: 300 } },
+    setCookies: ["baizhi_session=sess-X; Path=/; HttpOnly"],
+  }))
+  const result = await loginWithPhoneCode({ phone: "10000000000", code: "123456", site: SITE, fetchImpl: impl })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /人机验证/)
+})
+
+test("captcha_required:false 或 captcha:false：不算要求人机验证，照常成功", async () => {
+  for (const payload of [
+    { code: 0, captcha_required: false },
+    { code: 0, captcha: false },
+  ]) {
+    const { impl } = makeFetch(() => ({ json: payload }))
+    const result = await sendPhoneCode({ phone: "10000000000", site: SITE, fetchImpl: impl })
+    assert.equal(result.ok, true, JSON.stringify(payload))
+  }
+})

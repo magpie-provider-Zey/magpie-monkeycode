@@ -34,6 +34,23 @@ function originOf(site) {
   }
 }
 
+/**
+ * 报文是不是在要求人机验证：`captcha_required === true`，或带 `captcha` 字段
+ * （对象是上游回落的点选图片验证码，`true` 是纯布尔要求）。顶层与 `data` 都看。
+ */
+function captchaRequired(body) {
+  for (const value of [body, body?.data]) {
+    if (value === null || typeof value !== "object") continue
+    if (value.captcha_required === true) return true
+    if (value.captcha === true) return true
+    if (value.captcha !== null && typeof value.captcha === "object") return true
+  }
+  return false
+}
+
+const CAPTCHA_SEND_MESSAGE = "发送验证码需要人机验证，请打开百智云控制台在页面上完成验证后再试"
+const CAPTCHA_LOGIN_MESSAGE = "登录需要人机验证，请打开百智云控制台在页面上登录或完成验证后再试"
+
 /** 发验证码。 */
 export async function sendPhoneCode({ phone, site, fetchImpl = fetch, timeoutMs = 30_000 } = {}) {
   const number = typeof phone === "string" ? phone.trim() : ""
@@ -56,6 +73,8 @@ export async function sendPhoneCode({ phone, site, fetchImpl = fetch, timeoutMs 
   } catch {
     return { ok: false, error: `发送验证码失败：响应不是 JSON（HTTP ${response.status}）` }
   }
+  // code 为 0 也可能只是「这次要求先过人机验证」，并没有发短信。
+  if (captchaRequired(body)) return { ok: false, error: CAPTCHA_SEND_MESSAGE }
   if (Number(body.code) !== 0) {
     const message = typeof body.message === "string" ? body.message : `HTTP ${response.status}`
     // 「手机号未注册」是最常见的误操作：用户拿没注册过的号来登录。要说清。
@@ -93,6 +112,8 @@ export async function loginWithPhoneCode({ phone, code, site, fetchImpl = fetch,
   } catch {
     return { ok: false, error: `登录失败：响应不是 JSON（HTTP ${response.status}）` }
   }
+  // 上游要求人机验证时不能当登录成功，也不能拿响应里的 token 当会话。
+  if (captchaRequired(body)) return { ok: false, error: CAPTCHA_LOGIN_MESSAGE }
   if (Number(body.code) !== 0) {
     const message = typeof body.message === "string" ? body.message : `HTTP ${response.status}`
     if (/expired|not found/i.test(message)) return { ok: false, error: "验证码不对或已过期，重新点一次再收一条" }
