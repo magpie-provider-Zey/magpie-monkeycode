@@ -145,7 +145,7 @@ test("未登录：loader 返回空对象，usage 不伪造额度", async () => {
   assert.equal(usage.windows.length, 0)
 })
 
-test("额度：可用 / 每日 / 充值三个窗口，未配 cookie 给可读错误", async () => {
+test("额度：档位 / 每日 / 可用 / 充值 / 今日消耗五个窗口，未配 cookie 给可读错误", async () => {
   const plugin = await makeBaizhiPlugin()({ client: {} })
   const withCookie = { type: "api", key: JSON.stringify({ access_token: KEY, session_cookie: "sess" }) }
 
@@ -171,11 +171,18 @@ test("额度：可用 / 每日 / 充值三个窗口，未配 cookie 给可读错
     async () => {
       const usage = await plugin.auth.usage(async () => withCookie)
       const byName = Object.fromEntries(usage.windows.map((window) => [window.name, window]))
+      assert.equal(usage.windows[0].name, "当前档位", "档位 / 计费方式放卡片第一行")
+      assert.equal(byName["当前档位"].textOnly, true)
+      assert.match(byName["当前档位"].display, /百智云（按量计费） · \d+ 条可用/)
       assert.equal(byName["可用积分"].balance, 235.05, "1/100 积分换算")
       assert.equal(byName["每日积分"].balance, 5)
       assert.ok(byName["每日积分"].runsOutAt, "每日积分零点过期，要用官方字段表达")
       assert.equal(byName["每日积分"].runsOut, 5)
       assert.equal(byName["充值积分"].balance, 230.05)
+      assert.equal(byName["今日消耗"].aside, true, "今日消耗只上卡片，不参与路由")
+      assert.equal(byName["今日消耗"].amount, 0)
+      assert.equal(byName["今日消耗"].limit, 235.05, "分母 = 可用 + 今日已扣，进度条有真实分母")
+      assert.equal(byName["今日消耗"].unit, "积分")
       assert.equal(usage.plan, "百智云（按量计费）")
     },
   )
@@ -201,14 +208,16 @@ test("模型目录：provider.models 纯静态、绝不发网络（登录那一�
     assert.equal(Object.keys(models).length, BAIZHI_KNOWN_MODELS.length)
     assert.equal(models["deepseek-v4-pro"].limit.context, 1_000_000, "已知能力从本地表补，满 1M 统一写 1,000,000")
     assert.equal(models["deepseek-v4-pro"].tag, undefined, "满 1M 不写 K tag")
-    assert.equal(models["glm-5"].limit.context, 202_752, "GLM 窗口保留真实值")
-    assert.equal(models["glm-5"].tag, "203K", "不满 1M 写明确 K tag")
-    assert.equal(models["kimi-k2.6"].limit.context, 262_144)
-    assert.equal(models["kimi-k2.6"].tag, "262K")
-    assert.equal(models["minimax-m2.7"].limit.context, 204_800)
-    assert.equal(models["minimax-m2.7"].tag, "205K")
-    assert.equal(models["qwen3.6-plus"].limit.context, 1_000_000)
-    assert.equal(models["qwen3.6-plus"].tag, undefined)
+    assert.equal(models["kimi-k2.7-code"].limit.context, 262_144, "Kimi 窗口保留真实值")
+    assert.equal(models["kimi-k2.7-code"].tag, "262K", "不满 1M 写明确 K tag")
+    assert.equal(models["doubao-seed-2.0-pro"].limit.context, 229_376)
+    assert.equal(models["doubao-seed-2.0-pro"].tag, "229K")
+    assert.equal(models["qwen3.7-plus"].limit.context, 1_000_000)
+    assert.equal(models["qwen3.7-plus"].tag, undefined)
+    assert.equal(models["glm-5"], undefined, "更老同系列进 legacy，不对外列出")
+    assert.equal(models["kimi-k2.6"], undefined)
+    assert.equal(models["minimax-m2.7"], undefined)
+    assert.equal(models["qwen3.6-plus"], undefined)
   } finally {
     globalThis.fetch = original
   }
@@ -649,7 +658,11 @@ test("每日积分：领取成功后清该账号 usage 缓存，下次读取看�
     async () => {
       const getAuth = async () => sessionAuth()
       const before = await plugin.auth.usage(getAuth)
-      assert.equal(before.windows.find((window) => window.name === "每日积分"), undefined)
+      const beforeDaily = before.windows.find((window) => window.name === "每日积分")
+      assert.ok(beforeDaily, "每日积分窗口永远在，没领也说清")
+      assert.equal(beforeDaily.textOnly, true, "未领取不编余额，只给说明")
+      assert.equal(beforeDaily.balance, undefined)
+      assert.match(beforeDaily.display, /平台未发放/)
       const outcome = await plugin.auth.checkin(getAuth)
       assert.equal(outcome.outcome, "claimed")
       assert.equal(outcome.credit, 100)
@@ -671,11 +684,12 @@ test("每日积分过期时刻是下一个北京时间 0 点", () => {
   assert.equal(new Date(_internal.nextUtc8Midnight(afterMidnight)).toISOString(), "2026-11-04T16:00:00.000Z")
 })
 
-test("已知能力表：25 个静态模型都有上下文，满 1M 统一 1000000 且无 K tag，不满 1M 有 K tag", () => {
+test("已知能力表：22 个静态模型都有上下文，满 1M 统一 1000000 且无 K tag，不满 1M 有 K tag", () => {
   const contextual = BAIZHI_KNOWN_MODELS.filter((model) => model.context !== undefined)
   assert.equal(contextual.length, BAIZHI_KNOWN_MODELS.length)
   const oneM = contextual.filter((model) => model.context >= 1_000_000)
   assert.ok(oneM.every((model) => model.context === BAIZHI_MAX_CONTEXT))
+  // legacy 仍能按旧 id 查能力（请求别名 / 回显 / 不标错能力）。
   assert.equal(knownBaizhiModel("kimi-k2.6").context, 262_144)
   assert.equal(knownBaizhiModel("glm-5").context, 202_752)
   assert.equal(knownBaizhiModel("minimax-m2.7").context, 204_800)
@@ -688,16 +702,18 @@ test("已知能力表：25 个静态模型都有上下文，满 1M 统一 100000
   assert.equal(knownBaizhiModel("mimo-v2-flash").context, 262_144)
   const { staticModels } = _internal
   const models = staticModels(BAIZHI)
-  assert.equal(models["mimo-v2.5"].limit.context, BAIZHI_MAX_CONTEXT)
-  assert.equal(models["minimax-m3"].limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(models["mimo-v2.5-pro"].limit.context, BAIZHI_MAX_CONTEXT)
+  assert.equal(models["minimax-m4"].limit.context, BAIZHI_MAX_CONTEXT)
   assert.equal(models["doubao-seed-2.0-code"].tag, "256K")
   assert.equal(models["hy3"].tag, "192K")
+  assert.equal(models["mimo-v2.5"], undefined, "legacy 不进静态列表")
+  assert.equal(models["minimax-m3"], undefined, "legacy 不进静态列表")
 })
 
 test("DeepSeek 版本对齐：公开 id / 显示名 / 上游 apiId 与证据一致，旧 id 保留请求别名", () => {
   // 证据只按本机记录对齐（详见 src/baizhi/site.mjs 注释）：
   // - deepseek-flash：2026-12-12 issue #20 实测后端是 deepseek-v4.1-flash-1017，
-  //   0.2.17 指纹也一致；12-14 之后是否切 1214 无直证 ⇒ 公开 id 用 1017。
+  //   0.2.17 指纹也一致。12-24 起它被 1214 取代，只作 legacy 别名（不进列表）。
   // - deepseek-v4-flash：2026-12-18 02:38:57 本机直发记录回显
   //   deepseek-v4.1-flash-1214（usage.jsonl / routing/2026-12-18.jsonl）⇒ 公开 id 用 1214。
   // - deepseek-v4-pro：只有 2026-11-21..23 回显月粒度 deepseek-v4-pro-202606，
@@ -710,7 +726,6 @@ test("DeepSeek 版本对齐：公开 id / 显示名 / 上游 apiId 与证据一�
     "deepseek-v4-pro",
     "deepseek-v4.1-flash-1214",
     "deepseek-v4-flash-vision-exp",
-    "deepseek-v4.1-flash-1017",
   ])
 
   const pro = models["deepseek-v4-pro"]
@@ -734,7 +749,9 @@ test("DeepSeek 版本对齐：公开 id / 显示名 / 上游 apiId 与证据一�
   assert.equal(vision.limit.context, BAIZHI_MAX_CONTEXT)
   assert.equal(vision.capabilities.input.image, true)
 
-  const flash1017 = models["deepseek-v4.1-flash-1017"]
+  assert.equal(models["deepseek-v4.1-flash-1017"], undefined, "1017 被 1214 取代，降为 legacy 不进列表")
+  const flash1017 = _internal.modelEntry(BAIZHI, "deepseek-flash", "DeepSeek Flash")
+  assert.equal(flash1017.id, "deepseek-v4.1-flash-1017")
   assert.equal(flash1017.apiId, "deepseek-flash", "上游仍发原始 id deepseek-flash")
   assert.equal(flash1017.api.id, "deepseek-flash")
   assert.equal(flash1017.name, "DeepSeek V4.1 Flash 1017")

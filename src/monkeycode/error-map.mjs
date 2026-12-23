@@ -22,10 +22,13 @@ export const CODES = Object.freeze({
 })
 
 // 凭据 / 签名 / 风控类 403 与「模型不存在」共用 403，必须先拆开。
-const CREDENTIAL_REJECT = /invalid ohmyagent request|invalid signature|invalid api key|unauthori[sz]ed|TM\.\d+/i
+const CREDENTIAL_REJECT = /invalid ohmyagent request|invalid signature|invalid api key|unauthori[sz]ed/i
+// 网关反爬 / 风控：`403 {"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}`。
+// 它不是登录失效（换号 / 重登都没用），按风控 kept 处理，别把账号摘掉。
+const GATEWAY_RISK = /TM\.\d+|网络繁忙/i
 const MODEL_LEVEL = /forbidden|no access|无权访问|不存在|not found|model not found|模型不存在|无权使用/i
 const CONTENT_FILTER = /内容(?:审核|违规|过滤)|敏感|审核未通过|moderation|content[ _-]?filter|safety|illegal/i
-const RISK_CONTROL = /风控|risk[ _-]?control|risk blocked|账号受限|访问受限|blocked by risk/i
+const RISK_CONTROL = /风控|risk[ _-]?control|risk blocked|账号受限|访问受限|blocked by risk|TM\.\d+|网络繁忙/i
 
 const ERROR_HEADER_ALLOWLIST = Object.freeze([
   "retry-after",
@@ -149,6 +152,14 @@ export function classifyUpstreamError(status, text, headers) {
     }
   }
   if (status === 403) {
+    if (GATEWAY_RISK.test(raw)) {
+      return {
+        status: 403,
+        code: "upstream_error",
+        message: withText("上游网关繁忙或风控拦截（403", raw, "）——不是登录失效，请稍后再试，避免并发重试"),
+        headers: { ...keep(), "X-Magpie-Sign-In": "kept" },
+      }
+    }
     if (CREDENTIAL_REJECT.test(raw)) {
       return {
         status: 403,

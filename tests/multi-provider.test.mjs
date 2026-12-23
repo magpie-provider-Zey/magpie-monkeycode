@@ -1184,7 +1184,7 @@ test("三个插件各自只注册自己的 provider", async () => {
       `内置快照不该列档位条目：${id}`,
     )
   }
-  assert.equal(Object.keys(cfg.provider.baizhi.models).length, 25)
+  assert.equal(Object.keys(cfg.provider.baizhi.models).length, 22)
 })
 
 test("模型 id 里不许有斜杠：magpie 会把 <a>/<b> 读成「provider a 的模型 b」", async () => {

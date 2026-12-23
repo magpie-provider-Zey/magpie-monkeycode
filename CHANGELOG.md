@@ -3,6 +3,32 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.56-dev（未发布）— 2026-12-24 百智云模型精选与账号卡片重做
+
+**改了什么**
+
+- **百智云模型表精简为 22 条精选 + 30 条 legacy**：远端 54 条里只对外列「每厂商每系列最新 / 旗舰且上下文最大」的精选表（DeepSeek / GLM / Kimi / Qwen / MiniMax / MiMo / Doubao / Grok / GPT / 混元）；旧 30 条（含 `deepseek-v4.1-flash-1017` / `deepseek-flash`、`glm-5`、`kimi-k2.6`、`qwen3.6-plus` 等）降为 legacy，不进列表，继续作请求别名、回显归一与能力查表；内部条目（`bzmx*` / `pandawiki-*`）不进精选表；要诊断远端全量设 `MAGPIE_BAIZHI_SHOW_ALL=1`（嵌入类始终排除）。
+- **命名与上下文规则**：公开 id 不带厂商前缀 / 斜杠；显示名必须含公开 id 字母数字串、不露 raw id 或带斜杠 id（补 MiMo / Doubao / Grok 品牌词）；满 1M 统一 1,000,000（显示 1M），不满 1M 保留真实值并写 K tag；本地表没有的上下文向宿主模型库查（不猜）；图片能力只保留有实测证据的 `deepseek-v4-flash-vision-exp` 与 legacy `deepseek-v4.1-flash-1017`。
+- **百智云账号卡片一屏说清**（沿用 MonkeyCode 卡片的窗口字段）：「当前档位」行放最前（`百智云（按量计费） · 22 条可用（目录 54 条，其余为更老同系列 / 未精选）`）；「每日积分」永远一行（有余额给余额 + 北京时间 0 点过期，已领用完 / 未领取「平台未发放」给说明）；「今日消耗」改为卡片进度条（`aside`，已用 = 今日已扣，分母 = 可用 + 今日已扣；余额 ≤ 0 退回纯文字，不编分母）；钱包与用量并行读取，流水失败不连累整张卡片。
+- **风控与错误分类**：新增账号级冷却 `src/baizhi/cooldown.mjs`（按凭据哈希隔离、不落盘）——429 按 `Retry-After`（缺省 60 秒），403 风控从 30 秒起翻倍封顶 10 分钟，成功请求清零，冷却期内本地直接回 429 不打上游；403 带 `TM.*` / 「网络繁忙」的网关风控按 `kept`，不再误判登录失效；脱敏补 JWT、`bzy_` 前缀、查询串 token、`captcha_token` / `x-api-key` 等字段、手机号打码。
+- **目录缓存 last-good**：远端目录缓存原子写主文件与 last-good 副本，主文件损坏 / 半截时仍能读出上一份好目录。
+- **自动建 Key 名改为 `magpie-monkeycode`**（此前为 `magpie`）；`package.json` 的 `files` 补 `assets`（README 顶部 LOGO 随包可见）。
+- **测试与文档**：新增 `tests/baizhi-redo.test.mjs`（精选表结构、目录过滤与 show-all、卡片五种窗口、冷却单元与 loader 集成、last-good）；`tests/baizhi.test.mjs` / `tests/model-catalog-fixes.test.mjs` / `tests/multi-provider.test.mjs` / `tests/error-map.test.mjs` 随新精选表与卡片更新；README / `docs/internals.md` 同步。
+
+**怎么验证**
+
+- `node --test`：610 tests，610 pass / 0 fail（exit 0）。
+- `node scripts/check.mjs`：通过 49 · 警告 2 · 失败 0（exit 0；两条 aside 进度条提示与 MonkeyCode 同一做法）。
+- `node scripts/doctor.mjs`：ok 8 · warn 0 · fail 0。
+- `magpie plugin off/on` 重载成功；3426 `/v1/models` 列出 `baizhi/deepseek-v4.1-flash-1214`（显示名 `DeepSeek V4.1 Flash 1214`；当前配置只暴露这一条）；3426 `/v1/magpie/quotas` 的 baizhi 卡片出现「当前档位 / 每日积分 / 可用积分 / 今日消耗」四个窗口；经 3426 实发 `baizhi/deepseek-v4.1-flash-1214` 非流式与流式均 HTTP 200、内容 `OK`、响应 `model` 回显 `baizhi/deepseek-v4.1-flash-1214`。
+
+**未验证**
+
+- 未逐条实发 22 条精选模型；只实发了 `baizhi/deepseek-v4.1-flash-1214` 一条。
+- legacy 请求别名（如 `deepseek-flash` / `deepseek-v4.1-flash-1017`）只在离线单测验证，未在 3426 实发（当前配置只暴露精选表里的一条）。
+- 冷却与 403 风控只在离线 mock 验证，未触发真实上游风控。
+- GUI 卡片对「当前档位 / 每日积分 / 今日消耗」进度条的最终渲染未目检；只看到 3426 返回的窗口字段。
+
 ## 0.2.56-dev（未发布）— 2026-12-24 MonkeyCode 网关剥 output_config、手机号登录识别人机验证
 
 **改了什么**

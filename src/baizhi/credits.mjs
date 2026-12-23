@@ -256,7 +256,7 @@ async function claimDailyCreditHttp(cookie, site, { fetchImpl = fetch, timeoutMs
  * `period` 是**本地日历日**（实测 `2026-11-02` 与控制台「今日消耗」一致），
  * 所以「今天」也按本地时区算 —— 用 UTC 会把北京时间 00:00–08:00 的消耗算成昨天。
  */
-export async function fetchUsage(cookie, site, { period = "month", fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+export async function fetchUsage(cookie, site, { period = "month", fetchImpl = fetch, timeoutMs = 10_000, now = Date.now } = {}) {
   const normalized = cookieOf({ session_cookie: cookie }, site.sessionCookies, site.sessionCookie)
   if (normalized === undefined) return { ok: false, error: "未配置会话（session_cookie）" }
   const result = await platformRequest(
@@ -272,8 +272,8 @@ export async function fetchUsage(cookie, site, { period = "month", fetchImpl = f
     callCount: readNumberField(item, "call_count") ?? 0,
     credit: readNumberField(item, "credit") ?? 0,
   }))
-  const now = new Date()
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+  const date = new Date(typeof now === "function" ? now() : now)
+  const today = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
   const sum = (list, key) => list.reduce((total, item) => total + item[key], 0)
   const todayItems = items.filter((item) => item.period === today)
   return {
@@ -330,7 +330,7 @@ export async function exchangeSessionForKey(cookie, site, { fetchImpl = fetch, t
   const created = await platformRequest(
     normalized,
     `${site.consoleBaseUrl}${site.consoleApiKeysPath}`,
-    { method: "POST", body: { name: "magpie" }, fetchImpl, timeoutMs },
+    { method: "POST", body: { name: "magpie-monkeycode" }, fetchImpl, timeoutMs },
   )
   if (created.ok) {
     const unwrapped = unwrapEnvelope(created.data)

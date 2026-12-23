@@ -32,19 +32,19 @@
 
 - 三个供应商各自登录态、各自计费，互不覆盖。国内站与百智云是“一份身份两处通用”，但账号与余额仍是两套。
 - **网关请求签名**：MonkeyCode 的网关要求每个请求带 `X-OhMyAgent-Signature`；插件把模型 id 换回平台原值、补 system / instructions 之后，按最终请求体重算签名。
-- 推理报文按 Anthropic Messages API（`/v1/messages`）；MonkeyCode 按平台目录与账号档位 / 权限（含 `access_level`）过滤，只列该账号真实有权限、真实可用的模型（含 OpenAI Responses / Chat Completions 协议），档位未知时保守过滤，过滤结果为空才回退原目录；百智云在带凭据的 `provider.models` 里按该 Key 的远端目录缓存过滤（`config` 钩子拿不到 Key，只能列静态表；缓存缺失 / 失败 / 空时回退静态表）。
+- 推理报文按 Anthropic Messages API（`/v1/messages`）；MonkeyCode 按平台目录与账号档位 / 权限（含 `access_level`）过滤，只列该账号真实有权限、真实可用的模型（含 OpenAI Responses / Chat Completions 协议），档位未知时保守过滤，过滤结果为空才回退原目录；百智云在带凭据的 `provider.models` 里按该 Key 的远端目录缓存过滤内置精选表（每厂商每系列只留最新 / 旗舰且上下文最大的一款，共 22 条；`config` 钩子拿不到 Key，只能列静态表；缓存缺失 / 失败 / 空时回退静态表；更老同系列与远端独有模型默认不列，设 `MAGPIE_BAIZHI_SHOW_ALL=1` 可看远端全量，嵌入类始终排除）。
 - **响应回声与 SSE 规范化**：2xx 的 JSON / SSE 里把已知上游回声（平台原值 apiId、旧公开 id 别名、已知假标签）归一为目录公开模型 id（即使 magpie 传进来的 `body.model` 是 apiId，如 `monkeycode-basic/deepseek-flash` → `deepseek-v4.1-flash-1214`）；未知值一律透传，真正换模型仍会暴露；SSE 逐行跨 chunk 保留 LF/CRLF/空行与 `[DONE]`，OpenAI 通道缺 `[DONE]` 自动补齐、Anthropic 通道不误补；`reasoning_content` 与 `reasoning` 双写。
-- **错误分类与请求韧性**：401 带 `X-Magpie-Sign-In: expired`，402 额度（`kept`），403 区分签名（`expired`）/ 风控与普通拒绝（`kept`）/ 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次，`Retry-After` 超过上限不空等；响应头超时 60 秒、SSE 空闲超时 300 秒（没有整条流的 300 秒硬墙钟），错误文本统一脱敏。
+- **错误分类与请求韧性**：401 带 `X-Magpie-Sign-In: expired`，402 额度（`kept`），403 区分签名（`expired`）/ 风控与普通拒绝（`kept`）/ 内容 / 模型权限，404 带 `code=model_not_found`，429 保留 `Retry-After` 与限流头；只在输出前重试一次，`Retry-After` 超过上限不空等；响应头超时 60 秒、SSE 空闲超时 300 秒（没有整条流的 300 秒硬墙钟），错误文本统一脱敏。403 里的网关繁忙 / 风控（如 `TM.*`、「网络繁忙」）按风控 `kept`，不判登录失效；百智云账号级冷却：429 按 `Retry-After`（缺省 60 秒）、403 风控从 30 秒起翻倍封顶 10 分钟，冷却期内本地直接回 429 不再打上游，成功请求清零。
 - **多账号按序兜底**：勾几个账号就排几个号，前一个额度用完自动换下一个。
 - 模型目录跟随平台上下架；接口抖动时退回上一份快照，不会把列表清空。
 
 ## 模型目录
 
-**DeepSeek / GLM / Kimi / Qwen / MiniMax** —— 登录后跟随平台目录上下架；目录未拉取时用内置快照兜底。
+**DeepSeek / GLM / Kimi / Qwen / MiniMax / MiMo / Doubao / Grok / GPT / 混元** —— 登录后跟随平台目录上下架；目录未拉取时用内置快照兜底。百智云对外只列精选表 22 条（每厂商每系列只留最新 / 旗舰且上下文最大的一款）；更老同系列共 30 条（含 `deepseek-v4.1-flash-1017` / `deepseek-flash`、`glm-5`、`kimi-k2.6`、`qwen3.6-plus` 等）不进列表，只保留作旧 id 请求别名、回显归一与能力查表；远端目录里的内部 / 测试条目也不进精选表，要诊断远端全量设 `MAGPIE_BAIZHI_SHOW_ALL=1`（嵌入类始终排除）。
 
 - **名字只说模型**：模型名不带 `· 每日额度` / `· 积分` 这类后缀，显示的是 `DeepSeek V4.1 Flash 1214` 这样的纯模型名；贵不贵看 magpie 的倍率徽章（倍率 = 平台每百万 token 积分单价 ÷ 200，200 为 `1.0×` 基准档）。
 - **指纹对齐**：MonkeyCode 国内站 / 国际站的 `deepseek-flash` 统一指纹判定为 **1214**，显示名为 `DeepSeek V4.1 Flash 1214`；公开模型 id 为 `deepseek-v4.1-flash-1214`（上游 `apiId` 仍为 `monkeycode-basic/deepseek-flash`），旧 id `deepseek-flash` 保留为请求别名。
-- **百智云 DeepSeek 版本对齐**：旧公开 id 一律保留为请求别名（出站仍发上游原始 `api.id`）——`deepseek-v4-flash` 的公开 id 为 `deepseek-v4.1-flash-1214`（显示名 `DeepSeek V4.1 Flash 1214`），`deepseek-flash` 的公开 id 为 `deepseek-v4.1-flash-1017`（显示名 `DeepSeek V4.1 Flash 1017`，后端为多模态 1017）。`deepseek-v4-pro` 与 `deepseek-v4-flash-vision-exp` 的公开 id 与显示名不做版本改名；`deepseek-v4-pro` 仅在回显层把已知月粒度标签 `deepseek-v4-pro-202606` 归一到公开 id。
+- **百智云 DeepSeek 版本对齐**：旧公开 id 一律保留为请求别名（出站仍发上游原始 `api.id`）——`deepseek-v4-flash` 的公开 id 为 `deepseek-v4.1-flash-1214`（显示名 `DeepSeek V4.1 Flash 1214`，进精选表）；`deepseek-flash` 对应的公开 id `deepseek-v4.1-flash-1017`（显示名 `DeepSeek V4.1 Flash 1017`，后端为多模态 1017）被 1214 取代，降为 legacy：不进列表，旧 id 仍可请求、回显归一、查能力。`deepseek-v4-pro` 与 `deepseek-v4-flash-vision-exp` 的公开 id 与显示名不做版本改名；`deepseek-v4-pro` 仅在回显层把已知月粒度标签 `deepseek-v4-pro-202606` 归一到公开 id。
 - **档位前缀不进名字，但决定权限**：平台把同一模型按 `monkeycode-basic/…`、`monkeycode-pro/…`、`monkeycode-ultra/…` 各列一条。超出账号档位的条目不进列表；要看全量设 `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1`，那些条目名字后标「需 Pro 档」。
 - **额度用完后继续扣积分**：有日额度时（专业版 / 期间版），额度用完仍是这条模型继续扣积分，不跳模型；账号级开关「额度耗尽后消耗积分」默认开启（可在网页控制台关闭）。基础用户一律按积分计费。
 - **每日额度与积分是同一账号的两条读数**，不是三个独立额度池：三档的差别是能调哪些模型。
@@ -59,18 +59,20 @@
 |---|---|---|---|---|
 | `monkeycode` / `monkeycodeintl` | `deepseek-v4.1-flash-1214` | DeepSeek V4.1 Flash 1214 | `monkeycode-basic/deepseek-flash`（兜底） | 1,000,000（显示 1M） |
 | `monkeycode` / `monkeycodeintl` | `deepseek-v4-flash` | DeepSeek-V4-Flash | `monkeycode-basic/deepseek-v4-flash`（兜底） | 1,000,000（显示 1M） |
-| `baizhi` | `deepseek-v4.1-flash-1214`（旧 id `deepseek-v4-flash`） | DeepSeek V4.1 Flash 1214 | `deepseek-v4-flash` | 1,000,000（显示 1M） |
-| `baizhi` | `deepseek-v4.1-flash-1017`（旧 id `deepseek-flash`） | DeepSeek V4.1 Flash 1017 | `deepseek-flash` | 1,000,000（显示 1M） |
 | `baizhi` | `deepseek-v4-pro` | DeepSeek V4 Pro | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `deepseek-v4.1-flash-1214`（旧 id `deepseek-v4-flash`） | DeepSeek V4.1 Flash 1214 | `deepseek-v4-flash` | 1,000,000（显示 1M） |
 | `baizhi` | `deepseek-v4-flash-vision-exp` | DeepSeek V4 Flash Vision (exp) | 同名 | 1,000,000（显示 1M） |
-| `baizhi` | `qwen3.6-plus` / `qwen3.5-plus` / `qwen3.5-flash` / `qwen-flash` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
-| `baizhi` | `kimi-k2.6` / `kimi-k2.5` | 本地已知表名 | 同名 | 262,144（262K） |
-| `baizhi` | `glm-5.1` / `glm-5` / `glm-4.7` | 本地已知表名 | 同名 | 202,752（203K） |
-| `baizhi` | `minimax-m2.7` / `minimax-m2.5` | 本地已知表名 | 同名 | 204,800（205K） |
-| `baizhi` | `doubao-seed-2.0-code` / `doubao-seed-2.0-pro` / `glm-4.5-air` / `hy3` / `mimo-v2-flash` | 本地已知表名 | 同名 | 256,000 / 229,376 / 131,072 / 192,000 / 262,144（对应 `256K` / `229K` / `131K` / `192K` / `262K`） |
-| `baizhi` | `mimo-v2.5` / `mimo-v2.5-pro` / `minimax-m3` / `qwen3.7-max` / `qwen3.7-plus` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `glm-5.4` / `glm-5.3-flash` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `kimi-k3.1-pro` / `kimi-k2.7-code` | 本地已知表名 | 同名 | 1,000,000 / 262,144（对应 1M / `262K`） |
+| `baizhi` | `qwen4-max` / `qwen3.7-plus` / `qwen3.8-flash` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `minimax-m4` / `minimax-m3.1-flash` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `mimo-v2.5-pro` / `mimo-v2-flash` | 本地已知表名 | 同名 | 1,000,000 / 262,144（对应 1M / `262K`） |
+| `baizhi` | `doubao-seed-2.0-pro` / `doubao-seed-2.0-code` | 本地已知表名 | 同名 | 229,376 / 256,000（对应 `229K` / `256K`） |
+| `baizhi` | `grok-4.7` | Grok-4.7 | 同名 | 500,000（`500K`） |
+| `baizhi` | `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6-luna` / `gpt-5.6-terra` | 本地已知表名 | 同名 | 1,000,000（显示 1M） |
+| `baizhi` | `hy3` | Hy3 | 同名 | 192,000（`192K`） |
 
-真实目录以平台下发为准（登录后缓存，TTL 6 小时；刷新失败保留旧缓存与 last-good 副本）。
+真实目录以平台下发为准（登录后缓存，TTL 6 小时；刷新失败保留旧缓存与 last-good 副本）。百智云对外只列上面 22 条精选；要诊断远端全量设 `MAGPIE_BAIZHI_SHOW_ALL=1`（嵌入类仍排除）。
 
 ### 目录环境变量（平时不用设）
 
@@ -82,6 +84,7 @@
 | `MAGPIE_MONKEYCODE_SHOW_ALL_TIERS` | 设 `1` 连 pro / ultra 条目一起列出并标「需 Pro 档」 |
 | `MAGPIE_MONKEYCODE_HIDE_UNLISTED` | 平台标 `is_hidden` 的条目默认照列；设 `1` 隐藏 |
 | `MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS` | 设 `1` 同时显示档位条目与积分条目 |
+| `MAGPIE_BAIZHI_SHOW_ALL` | 设 `1` 把百智云远端目录全量列出（含更老同系列与远端独有模型；嵌入类仍排除） |
 | `MAGPIE_MONKEYCODE_HEADER_TIMEOUT_MS` | 响应头超时（默认 60000） |
 | `MAGPIE_MONKEYCODE_SSE_IDLE_TIMEOUT_MS` | SSE 空闲超时（默认 300000） |
 | `MAGPIE_MONKEYCODE_RETRY_AFTER_CAP_MS` | `Retry-After` 上限（默认 10000） |
@@ -151,6 +154,7 @@
 - **额度与积分如实显示**：每日额度（计费 token）、订阅档位（Basic / Pro / Ultra）、积分余额各一条读数；查不到的显示未知，不编造。
 - **账号卡片显示 401 ≠ 推理失效**：额度 / 积分 / 签到走网页会话 Cookie，401 表示该 Cookie 已过期或被上游注销（平台 `/api/v1/users/*` 返回 `401 未授权`）；推理走独立网关 Key，通常不受影响。重新登录该站点刷新网页会话即可恢复额度 / 签到；不要因此删除或重填推理 Key。插件不会把这种网页会话 401 当成推理账号失效，也不会在签到预检失败后继续算 PoW。
 - **「基础用户没有日额度」如实说**：平台取消基础用户的每日赠送额度（[官方公告](https://monkeycode.docs.baizhi.cloud/node/01a012e5-d949-76db-96d0-b9cf63283026)），这类账号的「每日额度」显示「平台未发放」，计费全部走积分；专业版 / 期间版仍有额度，照常给占比。
+- **百智云账号卡片一屏说清**：「当前档位」行 = 百智云（按量计费）+ 这个号够得着几条（精选 N 条 / 远端目录 M 条）；「每日积分」永远一行——已领取报余额与北京时间 0 点过期，领了且用完说清已用完，没领说「平台未发放」并给领取去处；「可用积分」「充值积分」（有充值才出）与「今日消耗」进度条（已用 = 今日已扣，分母 = 当前可用 + 今日已扣；余额 ≤ 0 退回纯文字，不编分母，流水失败不连累整张卡片）。
 - **每日签到（默认关闭）**：三个供应商都有，但默认关闭——关闭时宿主调用 `checkin` 直接返回 `{ outcome: "inactive" }`，不发任何请求。需要时在插件选项开启 `auto_checkin`（或设环境变量）。
   - MonkeyCode 两站：解开厂商的 PoW 验证题后完成；同账号并发只跑一条链（single-flight）。当天签过就不发写请求。
   - 百智云：对应控制台的「每日领积分 +100」。默认走 HTTP 领取链（先读钱包，已领取就零写请求）；开启 `auto_browser_claim` 才用无头 Chromium 跑官方控制台；遇到点选图片验证码默认不代解（返回 `captcha`），只有显式开启 `captcha_solve` 才交给识图模型。
@@ -210,7 +214,10 @@ src/monkeycode/response-echo.mjs  JSON/SSE 回声改写、逐行 SSE、[DONE] �
 src/monkeycode/request-gate.mjs  响应头超时、输出前一次重试、Retry-After 解析与上限
 src/monkeycode/credits.mjs / signing.mjs  平台接口（额度/签到）与网关签名原语
 src/monkeycode/provision.mjs / sso-import.mjs  百智云登录后自动开通国内站、账号库读写
-src/baizhi/runtime.mjs       百智云钩子装配与安全默认选项
+src/baizhi/site.mjs         百智云常量、22 条精选表与 30 条 legacy（命名 / 上下文 / 别名）
+src/baizhi/runtime.mjs      百智云钩子装配（目录 / loader / usage / checkin）与安全默认选项
+src/baizhi/catalog.mjs      百智云远端目录缓存（按 Key 隔离、TTL 6 小时、原子写、last-good）
+src/baizhi/cooldown.mjs     百智云账号级冷却（429 Retry-After、403 风控退避、按凭据哈希隔离）
 src/baizhi/credits.mjs / daily-claim-browser.mjs / captcha-solve.mjs  积分、每日领取、点选验证码
 src/options.mjs              插件选项声明与读取
 src/redact.mjs               错误文本 / 摘要统一脱敏
@@ -225,7 +232,8 @@ docs/                        协议、计费、邀请与自动开通的取证文
 - 自动签到 / 浏览器自动领积分 / 点选验证码代解默认关闭；不开时 `checkin` 只返回 `inactive`，不发任何请求。
 - 百智云点选验证码只在显式开启 `captcha_solve` 时交给 magpie 识图模型；识图判错会换图重试有限轮，仍失败如实报 `captcha`。
 - 目录缓存 TTL 6 小时；刷新失败保留旧缓存与 `last-good` 副本，不把列表清空。
-- 百智云 `config` 钩子没有账号 Key，读不到按 Key 隔离的远端目录缓存，只列内置静态表；带凭据的 `provider.models` 才按该 Key 的远端目录缓存过滤。缓存由登录收尾（最多等 8 秒）与请求前的过期后台刷新写入（TTL 6 小时）；过期时先用上一份缓存并后台刷新，缓存缺失 / 失败 / 空时回退静态表，不阻塞登录或列模型。
+- 百智云 `config` 钩子没有账号 Key，读不到按 Key 隔离的远端目录缓存，只列内置静态表；带凭据的 `provider.models` 才按该 Key 的远端目录缓存过滤精选表，默认只列 22 条（更老同系列与远端独有模型不列；`MAGPIE_BAIZHI_SHOW_ALL=1` 可看全量，嵌入类仍排除）。缓存由登录收尾（最多等 8 秒）与请求前的过期后台刷新写入（TTL 6 小时）；过期时先用上一份缓存并后台刷新，缓存缺失 / 失败 / 空时回退静态表，不阻塞登录或列模型；主文件损坏时退回 last-good 副本。
+- 百智云账号级冷却只在当前进程内按凭据身份（API Key 哈希）生效，不落盘、不跨进程 / 账号共享，重启后清零。
 - 响应 `model` 回声只改写该请求的已知值（apiId / 平台原值 / 旧公开 id 别名 / 已知假标签），并归一为目录公开 id；未知值透传，真实换模型仍会暴露。
 - 长流按 SSE 空闲超时（默认 300 秒，有新字节即重置）判定，没有整条流的硬墙钟。
 - 自动开通用的是已保存的国内站邀请码（`monkeycode-invite.json`）；「从本机客户端导入」没有输入框，只能沿用已保存的码。

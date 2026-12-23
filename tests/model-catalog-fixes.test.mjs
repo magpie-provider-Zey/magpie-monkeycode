@@ -163,14 +163,20 @@ test("百智云远端目录缓存：provider.models 按 Key 过滤、config 不�
     writeRemoteCatalog(BZ_KEY, [
       { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
       { id: "glm-5", name: "GLM-5" },
+      { id: "doubao-seed-2.0-pro", name: "Doubao Seed 2.0 Pro" },
     ])
     const plugin = await makeBaizhiPlugin(BAIZHI)({ client: {} })
     const models = await plugin.provider.models({ models: { stale: { id: "stale" } } }, { auth: bzAuth })
-    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4-pro", "glm-5"], "按远端缓存过滤，静态表里其它 13 条不列")
+    assert.deepEqual(
+      Object.keys(models).sort(),
+      ["deepseek-v4-pro", "doubao-seed-2.0-pro"],
+      "按远端缓存过滤精选表；legacy（glm-5）与静态表里其它条目不列",
+    )
     assert.equal(models["deepseek-v4-pro"].limit.context, 1_000_000, "满 1M 统一 1,000,000")
     assert.equal(models["deepseek-v4-pro"].tag, undefined)
-    assert.equal(models["glm-5"].limit.context, 202_752, "GLM 窗口保留真实值")
-    assert.equal(models["glm-5"].tag, "203K", "不满 1M 写明确 K tag")
+    assert.equal(models["doubao-seed-2.0-pro"].limit.context, 229_376, "不满 1M 的窗口保留真实值")
+    assert.equal(models["doubao-seed-2.0-pro"].tag, "229K", "不满 1M 写明确 K tag")
+    assert.equal(models["glm-5"], undefined, "legacy 不进列表")
     assert.equal(models.stale, undefined, "宿主旧表不得复活")
 
     // config 钩子没有凭据 ⇒ 静态表，且不合并宿主旧 provider.models。
@@ -181,10 +187,10 @@ test("百智云远端目录缓存：provider.models 按 Key 过滤、config 不�
   })
 })
 
-test("百智云远端目录：原始 DeepSeek id 映射为版本对齐后的公开 id / 显示名 / apiId", async () => {
+test("百智云远端目录：原始 DeepSeek id 映射为版本对齐后的公开 id / 显示名 / apiId（legacy 1017 不列）", async () => {
   const { makeBaizhiPlugin } = await import("../src/baizhi/runtime.mjs")
   const { writeRemoteCatalog } = await import("../src/baizhi/catalog.mjs")
-  const { BAIZHI } = await import("../src/baizhi/site.mjs")
+  const { BAIZHI, knownBaizhiModel } = await import("../src/baizhi/site.mjs")
   await withCacheDir(async () => {
     writeRemoteCatalog(BZ_KEY, [
       { id: "deepseek-v4-pro", name: "deepseek-v4-pro" },
@@ -197,7 +203,6 @@ test("百智云远端目录：原始 DeepSeek id 映射为版本对齐后的公�
     assert.deepEqual(Object.keys(models).sort(), [
       "deepseek-v4-flash-vision-exp",
       "deepseek-v4-pro",
-      "deepseek-v4.1-flash-1017",
       "deepseek-v4.1-flash-1214",
     ])
     assert.equal(models["deepseek-v4-pro"].api.id, "deepseek-v4-pro")
@@ -208,10 +213,9 @@ test("百智云远端目录：原始 DeepSeek id 映射为版本对齐后的公�
     assert.equal(models["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214")
     assert.equal(models["deepseek-v4.1-flash-1214"].limit.context, 1_000_000)
 
-    assert.equal(models["deepseek-v4.1-flash-1017"].apiId, "deepseek-flash")
-    assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-flash")
-    assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
-    assert.equal(models["deepseek-v4.1-flash-1017"].capabilities.input.image, true)
+    assert.equal(models["deepseek-v4.1-flash-1017"], undefined, "1017 被 1214 取代，降为 legacy 不列")
+    assert.equal(knownBaizhiModel("deepseek-flash").id, "deepseek-v4.1-flash-1017", "旧 id 仍能查能力")
+    assert.equal(knownBaizhiModel("deepseek-flash").image, true, "issue #20 实测能看图")
 
     assert.equal(models["deepseek-v4-flash-vision-exp"].api.id, "deepseek-v4-flash-vision-exp")
     assert.equal(models["deepseek-v4-flash-vision-exp"].name, "DeepSeek V4 Flash Vision (exp)")
@@ -224,6 +228,9 @@ test("百智云 loader：出站公开 id→apiId、JSON/SSE 回显归一（含�
   const { writeRemoteCatalog } = await import("../src/baizhi/catalog.mjs")
   const { BAIZHI } = await import("../src/baizhi/site.mjs")
   await withCacheDir(async () => {
+    // 带斜杠的未知远端条目只在 show-all 逃生口下才列出；这里锁的是压平 + 出站映射 + 回显归一。
+    const prevShowAll = process.env.MAGPIE_BAIZHI_SHOW_ALL
+    process.env.MAGPIE_BAIZHI_SHOW_ALL = "1"
     writeRemoteCatalog(BZ_KEY, [
       { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro" },
       { id: "deepseek-flash", name: "DeepSeek Flash" },
@@ -331,6 +338,8 @@ test("百智云 loader：出站公开 id→apiId、JSON/SSE 回显归一（含�
       assert.equal((await other.json()).model, "real-other-model")
     } finally {
       globalThis.fetch = original
+      if (prevShowAll === undefined) delete process.env.MAGPIE_BAIZHI_SHOW_ALL
+      else process.env.MAGPIE_BAIZHI_SHOW_ALL = prevShowAll
     }
   })
 })
@@ -533,6 +542,8 @@ test("百智云 loader 请求体 bytes/Blob/ReadableStream：bytes 出站映射+
   const { writeRemoteCatalog } = await import("../src/baizhi/catalog.mjs")
   const { BAIZHI } = await import("../src/baizhi/site.mjs")
   await withCacheDir(async () => {
+    const prevShowAll = process.env.MAGPIE_BAIZHI_SHOW_ALL
+    process.env.MAGPIE_BAIZHI_SHOW_ALL = "1"
     writeRemoteCatalog(BZ_KEY, [{ id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro" }])
     const plugin = await makeBaizhiPlugin(BAIZHI)({ client: {} })
     const loader = await plugin.auth.loader(async () => bzAuth)
@@ -612,6 +623,8 @@ test("百智云 loader 请求体 bytes/Blob/ReadableStream：bytes 出站映射+
       assert.equal(streamSent, requestStream, "ReadableStream 原样发送")
     } finally {
       globalThis.fetch = original
+      if (prevShowAll === undefined) delete process.env.MAGPIE_BAIZHI_SHOW_ALL
+      else process.env.MAGPIE_BAIZHI_SHOW_ALL = prevShowAll
     }
   })
 })
@@ -753,7 +766,7 @@ test("百智云 finishSignIn：await 远端目录落盘，返回后 provider.mod
     assert.deepEqual(readRemoteCatalog(apiKey).map((model) => model.id), ["deepseek-v4-pro", "glm-5"], "返回前目录已落盘")
     const plugin = await (await import("../src/baizhi/runtime.mjs")).makeBaizhiPlugin(BAIZHI)({ client: {} })
     const models = await plugin.provider.models({ models: {} }, { auth: { type: "api", key: apiKey } })
-    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4-pro", "glm-5"])
+    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4-pro"], "精选表只列远端仍在的 keep 模型；glm-5 降为 legacy 不列")
   })
 })
 

@@ -13,6 +13,9 @@
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
 import { createUsageCache } from "../usage-cache.mjs"
 import { createRefreshLock } from "../refresh-lock.mjs"
+import { contextOf } from "../model-context.mjs"
+import { parseRetryAfterMs } from "../monkeycode/request-gate.mjs"
+import { createCooldown, cooldownKeyOf } from "./cooldown.mjs"
 
 import { parseCredential, hasToken, signInSuccess } from "../credential.mjs"
 // 出站 UA 的唯一来源（所有打上游的请求共用这一条），见 src/platform-http.mjs 的注释。
@@ -38,7 +41,7 @@ import { fetchWithHeaderTimeout, fetchWithRetry, limitsFromEnv } from "../monkey
 import {
   claimDailyCredit, exchangeSessionForKey, fetchInviteCode, fetchProfile, fetchUsage, fetchWallet,
 } from "./credits.mjs"
-import { ANTHROPIC_VERSION, BAIZHI, baizhiDisplayName, baizhiPublicId, knownBaizhiModel } from "./site.mjs"
+import { ANTHROPIC_VERSION, BAIZHI, BAIZHI_LEGACY_MODELS, baizhiDisplayName, baizhiPublicId, knownBaizhiModel } from "./site.mjs"
 import { isRemoteCatalogStale, readRemoteCatalog, refreshRemoteCatalog } from "./catalog.mjs"
 import { modelTagFor, normalizeContext } from "../model-limits.mjs"
 
@@ -87,7 +90,7 @@ function safeModelId(raw) {
   return baizhiPublicId(raw)
 }
 
-/** 把一条模型编译成 magpie 的形状；能力只从本地已知表补，未知就不写。 */
+/** 把一条模型编译成 magpie 的形状；能力从本地已知表补，未知就不写（上下文再向宿主模型库查）。 */
 function modelEntry(site, rawId, name) {
   const apiId = String(rawId ?? "").trim()
   const id = safeModelId(apiId)
@@ -96,7 +99,9 @@ function modelEntry(site, rawId, name) {
   // 本地已知表的显示名是版本对齐后的权威名字，优先于远端的原始 id / 旧名。
   const displayName = baizhiDisplayName(apiId, known?.name ?? name, known?.name)
   // 上下文统一归一：>=1,000,000 → 1,000,000（前端才显示 1M），<1M 保留真实值并给 K tag。
-  const context = normalizeContext(known?.context)
+  // 本地表没写时向 magpie 宿主模型库查（不猜）；查不到就不写 limit。
+  const rawContext = known?.context ?? hostContextOf(apiId) ?? hostContextOf(id)
+  const context = normalizeContext(rawContext)
   const output = Number(known?.output) > 0 && Number.isFinite(Number(known.output)) ? Number(known.output) : 0
   const image = known?.image === true
   const tag = modelTagFor(context, known?.tag)
@@ -144,11 +149,28 @@ function staticModels(site) {
 
 const NON_CHAT_MODEL = /embed|rerank|tts|whisper/i
 
+/** 宿主模型库里的上下文（查不到返回 undefined，不猜）。 */
+function hostContextOf(modelId) {
+  try {
+    return contextOf(modelId)
+  } catch {
+    return undefined
+  }
+}
+
+/** `MAGPIE_BAIZHI_SHOW_ALL=1`：远端目录全量列出（含更老同系列与远端独有模型）。 */
+function showAllBaizhiModels() {
+  return process.env.MAGPIE_BAIZHI_SHOW_ALL === "1"
+}
+
 /**
  * 当前账号的可用模型清单：远端缓存（按 API Key）优先，静态表兜底。
  *
- * 远端目录才是「这个 Key 真实可用」的集合；缓存缺失 / 失败 / 空时回退静态 15 条。
- * 远端有内容但一条都不在静态表里 ⇒ 以远端为准（不丢新模型）。
+ * 2026-12-24 按重做标准：只列「每厂商每系列最新 / 旗舰且上下文最大」的精选表
+ * （`site.models` = `BAIZHI_KEEP_MODELS`）。远端目录缓存只用来判断「这个 Key 现在
+ * 还能调哪些」：精选表里远端仍有下发的才列（远端没给但 Key 没缓存时用内置表）。
+ * 更老的同系列模型、远端独有的未知模型默认不列；要看全量设 `MAGPIE_BAIZHI_SHOW_ALL=1`。
+ *
  * 返回的 `id` 是公开模型 id，`apiId` 是上游请求体里的原始 id。
  *
  * @returns {{ id: string, apiId: string, name: string }[]}
@@ -162,22 +184,41 @@ function resolveBaizhiModels(site, apiKey) {
   const remote = readRemoteCatalog(apiKey)
   if (remote === undefined || remote.length === 0) return known
   const remoteById = new Map(remote.map((model) => [model.id, model]))
+  if (showAllBaizhiModels()) {
+    const out = []
+    const seen = new Set()
+    for (const model of remote) {
+      if (NON_CHAT_MODEL.test(model.id)) continue
+      const publicId = baizhiPublicId(model.id) || model.id
+      if (publicId.length === 0 || seen.has(publicId)) continue
+      seen.add(publicId)
+      out.push({
+        id: publicId,
+        apiId: model.id,
+        name: baizhiDisplayName(model.id, model.name, knownBaizhiModel(model.id)?.name),
+      })
+    }
+    if (out.length > 0) return out
+    return known
+  }
   const matched = known
     .filter((model) => remoteById.has(model.apiId) || remoteById.has(model.id))
     .map((model) => {
       const remoteModel = remoteById.get(model.apiId) ?? remoteById.get(model.id)
       return { ...model, name: remoteModel.name || model.name }
     })
-  const knownIds = new Set(known.flatMap((model) => [model.id, model.apiId]))
-  const extra = remote
-    .filter((model) => !knownIds.has(model.id) && !NON_CHAT_MODEL.test(model.id))
-    .map((model) => ({
-      id: baizhiPublicId(model.id) || model.id,
-      apiId: model.id,
-      name: baizhiDisplayName(model.id, model.name),
-    }))
-  const combined = [...matched, ...extra]
-  return combined.length > 0 ? combined : known
+  // 远端的 extra（未知 / 更老同系列 / 内部条目）不再列；精选表被远端全部下架时也回退内置表。
+  return matched.length > 0 ? matched : known
+}
+
+/** 「当前档位」行的后半句：这个号够得着几条（与列表同一个 resolve）。 */
+function catalogCoverageText(site, apiKey) {
+  const listed = catalogModelsFor(site, apiKey)
+  const count = Object.keys(listed).length
+  const remote = readRemoteCatalog(apiKey)
+  if (remote === undefined || remote.length === 0) return `${count} 条可用（内置表）`
+  const total = remote.length
+  return count >= total ? `${count} 条可用（目录 ${total} 条）` : `${count} 条可用（目录 ${total} 条，其余为更老同系列 / 未精选）`
 }
 
 /** 按账号缓存编译成 magpie 的模型表；结果为空时回退静态表。 */
@@ -206,8 +247,8 @@ function nextUtc8Midnight(now = Date.now()) {
   return (Math.floor(local / 86_400_000) + 1) * 86_400_000 - offset
 }
 
-/** 读一次积分并拼成 magpie 的 usage 形状。 */
-async function readUsage(site, credential, fetchImpl) {
+/** 读一次积分并拼成 magpie 的 usage 形状（卡片一屏说清：档位 / 每日积分 / 积分余额 / 今日消耗）。 */
+async function readUsage(site, credential, fetchImpl, { now } = {}) {
   const cookie = credential.session_cookie
   if (typeof cookie !== "string" || cookie.trim().length === 0) {
     return {
@@ -219,32 +260,73 @@ async function readUsage(site, credential, fetchImpl) {
       windows: [],
     }
   }
-  const wallet = await fetchWallet(cookie, site, { fetchImpl })
+  const nowMs = typeof now === "function" ? now() : (Number.isFinite(now) ? now : Date.now())
+  // 钱包与用量互不依赖 —— 并行发，别让额度卡片为两条读数付两倍延迟。
+  const [wallet, usage] = await Promise.all([
+    fetchWallet(cookie, site, { fetchImpl }),
+    fetchUsage(cookie, site, { fetchImpl, now: nowMs }).catch(() => ({ ok: false })),
+  ])
   if (!wallet.ok) return { error: redactText(wallet.error), windows: [] }
-  const usage = await fetchUsage(cookie, site, { fetchImpl }).catch(() => ({ ok: false }))
 
   const windows = []
-  // 主行：可用积分（temporary + permanent − frozen，上游已经算好）。
-  windows.push(usageWindow({ name: "可用积分", balance: wallet.wallet.available, unit: "积分" }))
-  // 每日积分：零点过期 —— 用官方字段 runsOutAt + runsOut 表达，不拼进 display。
+  // 档位行放最前：百智云是纯按量计费（没有订阅档位），这一行说清计费方式 + 这个号
+  // 在精选表里够得着几条（与 provider.models 同一个 resolve）。
+  const coverage = catalogCoverageText(site, credential.access_token)
+  windows.push(usageWindow({
+    name: "当前档位",
+    textOnly: true,
+    display: coverage.length > 0 ? `百智云（按量计费） · ${coverage}` : "百智云（按量计费）",
+  }))
+  // 每日积分：永远给这一行 —— 领了画余额 + 零点过期；没领 / 已用完如实说清。
   if (wallet.wallet.temporary > 0) {
     windows.push(usageWindow({
       name: "每日积分",
       balance: wallet.wallet.temporary,
       unit: "积分",
-      runsOutAt: new Date(nextUtc8Midnight()).toISOString(),
+      runsOutAt: new Date(nextUtc8Midnight(nowMs)).toISOString(),
       runsOut: wallet.wallet.temporary,
     }))
+  } else if (wallet.wallet.dailyClaimed) {
+    windows.push(usageWindow({
+      name: "每日积分",
+      textOnly: true,
+      display: "已领取 · 今日余额已用完（北京时间 0 点重置）",
+    }))
+  } else {
+    windows.push(usageWindow({
+      name: "每日积分",
+      textOnly: true,
+      display: "平台未发放（今日还没领；到控制台「每日领积分」或开启自动签到领取）",
+    }))
   }
+  // 主行：可用积分（temporary + permanent − frozen，上游已经算好）。
+  windows.push(usageWindow({ name: "可用积分", balance: wallet.wallet.available, unit: "积分" }))
   if (wallet.wallet.permanent > 0) {
     windows.push(usageWindow({ name: "充值积分", balance: wallet.wallet.permanent, unit: "积分" }))
   }
-  if (usage.ok && usage.usage.todayCredit > 0) {
-    windows.push(usageWindow({
-      name: "今日消耗",
-      textOnly: true,
-      display: `${usage.usage.todayCredit} 积分 / ${usage.usage.todayCalls} 次调用`,
-    }))
+  // 今日消耗：进度条只上卡片（aside，路由从不读它）。平台不下发「总额度」，分母取
+  // 「当前可用 + 今日已扣」= 今天开始时的池子，已用 = 今日已扣 —— 与 MonkeyCode 同一口径。
+  // 可用 <= 0（透支）时分母不合法，退回纯文字，不编分母。
+  if (usage.ok) {
+    const credit = usage.usage.todayCredit
+    const calls = usage.usage.todayCalls
+    const pool = Number(wallet.wallet.available) + Number(credit)
+    if (Number.isFinite(wallet.wallet.available) && wallet.wallet.available > 0 && Number.isFinite(pool) && pool > 0) {
+      windows.push(usageWindow({
+        name: "今日消耗",
+        amount: credit,
+        limit: pool,
+        unit: "积分",
+        aside: true,
+      }))
+    } else {
+      const used = credit > 0 || calls > 0
+      windows.push(usageWindow({
+        name: "今日消耗",
+        textOnly: true,
+        display: used ? `${credit} 积分 / ${calls} 次调用` : "今日未扣积分",
+      }))
+    }
   }
   return buildUsage({ plan: "百智云（按量计费）", windows })
 }
@@ -598,6 +680,8 @@ export function makeBaizhiPlugin(site = BAIZHI) {
   return async (ctx = {}, options = {}) => {
     const client = ctx?.client
     const usageCache = createUsageCache({ ttlMs: 60_000, failTtlMs: 5_000 })
+    // 账号级冷却：429 按 Retry-After、403 风控指数退避；成功请求清零（按凭据哈希隔离）。
+    const cooldown = createCooldown()
     // 同一实例、同一账号的并发领取只跑一条 PoW + POST 链；不回放，后续调用重新读幂等状态。
     const checkinLock = createRefreshLock({ replayMs: 0 })
     // 邀请码策略（`~/.cache/magpie/baizhi-invite.json`）。**按插件实例**建，
@@ -979,6 +1063,15 @@ export function makeBaizhiPlugin(site = BAIZHI) {
                 const known = knownBaizhiModel(apiId) ?? knownBaizhiModel(publicId)
                 for (const alias of known?.aliases ?? []) remember(alias, apiId, publicId)
               }
+              // legacy 模型不进列表，但旧公开 id / apiId 仍要能映射回上游（旧勾选、旧路由组继续能用）。
+              for (const known of BAIZHI_LEGACY_MODELS) {
+                const apiId = String(known.apiId ?? known.id).trim()
+                const publicId = known.id
+                if (apiId.length === 0 || publicId.length === 0) continue
+                remember(publicId, apiId, publicId)
+                remember(apiId, apiId, publicId)
+                for (const alias of known.aliases ?? []) remember(alias, apiId, publicId)
+              }
 
               let requestedModel = ""
               let sentModel = ""
@@ -1001,7 +1094,11 @@ export function makeBaizhiPlugin(site = BAIZHI) {
                 }
               }
 
-              const catalogModels = models.map((model) => {
+              const catalogModels = [...models, ...BAIZHI_LEGACY_MODELS.map((m) => ({
+                id: m.id,
+                apiId: String(m.apiId ?? m.id).trim(),
+                name: m.name,
+              }))].map((model) => {
                 const apiId = String(model.apiId ?? "").trim()
                 return {
                   id: safeModelId(apiId) || safeModelId(model.id) || model.id,
@@ -1024,12 +1121,35 @@ export function makeBaizhiPlugin(site = BAIZHI) {
                   echoSeen.add(alias)
                   extraEchoValues.push(alias)
                 }
+                // 旧公开 id / 上游 apiId 也是已知回声（legacy 模型归一为它的公开 id）。
+                for (const alias of [known.id, known.apiId, ...(known.aliases ?? [])]) {
+                  if (typeof alias !== "string" || alias.length === 0) continue
+                  if (alias === requestedForEcho || alias === sentForEcho || echoSeen.has(alias)) continue
+                  echoSeen.add(alias)
+                  extraEchoValues.push(alias)
+                }
               }
               addKnownEchoAliases(requestedForEcho)
               addKnownEchoAliases(sentForEcho)
+              // legacy 模型：请求旧 id（如 deepseek-v4.1-flash-1017 / deepseek-flash）时，对照它自己的回声标签。
+              for (const known of BAIZHI_LEGACY_MODELS) {
+                const own = [known.id, String(known.apiId ?? known.id), ...(known.aliases ?? []), ...(known.echoAliases ?? [])]
+                if (!own.includes(requestedForEcho) && !own.includes(sentForEcho)) continue
+                addKnownEchoAliases(known.id)
+              }
 
               const limits = limitsFromEnv()
               const outerSignal = init?.signal ?? request?.signal ?? undefined
+              const coolKey = cooldownKeyOf(apiKey)
+              // 冷却期内本地直接回 429，不负重打上游（冷却按凭据身份隔离）。
+              const coolingMs = cooldown.remaining(coolKey)
+              if (coolingMs > 0) {
+                const reason = cooldown.reasonOf(coolKey)
+                const seconds = Math.max(1, Math.ceil(coolingMs / 1000))
+                return errorResponse(429, "rate_limited",
+                  `百智云账号冷却中（${reason === "risk" ? "刚被风控拦截" : "刚被限流"}，约 ${seconds} 秒后恢复）——请稍后再试`,
+                  { "retry-after": String(seconds) })
+              }
               const doFetch = () => fetchWithHeaderTimeout(fetch, url, {
                 method: init?.method ?? request?.method ?? "POST",
                 headers,
@@ -1049,7 +1169,19 @@ export function makeBaizhiPlugin(site = BAIZHI) {
                 return errorResponse(502, "upstream_error", `上游请求失败：${redactText(error?.message ?? error)}`)
               }
 
-              if (!response.ok) return await mapUpstreamResponse(response)
+              if (!response.ok) {
+                // 429：按 Retry-After 冷却（没给就 60 秒）；403 风控（非登录失效）：指数退避。
+                const errText = await response.clone().text().catch(() => "")
+                if (response.status === 429) {
+                  const ms = parseRetryAfterMs(response.headers) ?? 60_000
+                  cooldown.block(coolKey, ms, "rate_limited")
+                } else if (response.status === 403 && /风控|risk[ _-]?control|risk blocked|账号受限|访问受限|blocked by risk|TM\.\d+/i.test(errText)) {
+                  // 带 TM.* 的 403 是网关反爬 / 风控（网络繁忙），不是登录失效。
+                  cooldown.noteRisk(coolKey)
+                }
+                return await mapUpstreamResponse(response)
+              }
+              cooldown.clear(coolKey)
               return await rewriteResponseBody(response, {
                 requestedModel,
                 sentModel,
@@ -1075,7 +1207,7 @@ export function makeBaizhiPlugin(site = BAIZHI) {
           if (credential === undefined) return { error: "未登录", windows: [] }
           const key = credential.user_id ?? credential.access_token
           try {
-            return await usageCache.read(`${site.id}\n${key}`, () => readUsage(site, credential))
+            return await usageCache.read(`${site.id}\n${key}`, () => readUsage(site, credential, undefined, { now: Date.now }))
           } catch (error) {
             return { error: redactText(error?.message ?? error), windows: [] }
           }

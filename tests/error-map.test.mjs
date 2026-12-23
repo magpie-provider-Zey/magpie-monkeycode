@@ -143,6 +143,29 @@ test("redactText：已知值 + 字段名 + 裸前缀三层脱敏", () => {
   assert.match(out, /<redacted>/)
 })
 
+test("redactText：JWT / bzy_ 前缀 / 查询串 token / 验证码 token / 手机号", () => {
+  const jwt = "eyJ0ZXN0IjoiZmFrZSJ9.eyJ1c2VyIjoiZGVtbyJ9.ZmFrZXNpZw"
+  const out = redactText(
+    `jwt ${jwt} key bzy_abcdef12345678 url https://x.test/a?token=abc123&x=1 captcha_token=c9secret phone 13812345678`,
+  )
+  assert.equal(out.includes(jwt), false, "JWT 不能漏")
+  assert.equal(out.includes("bzy_abcdef12345678"), false, "bzy_ 前缀 Key 不能漏")
+  assert.equal(out.includes("abc123"), false, "查询串里的 token 不能漏")
+  assert.match(out, /token=<redacted>&x=1/)
+  assert.equal(out.includes("c9secret"), false, "captcha_token 不能漏")
+  assert.match(out, /captcha_token=<redacted>/)
+  assert.match(out, /138\*\*\*\*5678/, "手机号中间四位打码")
+})
+
+test("classifyUpstreamError：403 TM.* 网关繁忙按风控 kept，不判登录失效", () => {
+  const tm = classifyUpstreamError(403, '{"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}')
+  assert.equal(tm.status, 403)
+  assert.equal(tm.code, "upstream_error")
+  assert.equal(tm.headers["X-Magpie-Sign-In"], "kept", "网关繁忙不是登录失效，不能摘账号")
+  assert.match(tm.message, /网关繁忙或风控拦截/)
+  assert.match(tm.message, /不是登录失效/)
+})
+
 test("upstreamError：返回带 status / code / signIn 的 Error，不是裸 Error", () => {
   const error = upstreamError("缺 signing_secret", { status: 401, code: "session_expired", signIn: "expired" })
   assert.equal(error.status, 401)

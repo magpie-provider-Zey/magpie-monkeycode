@@ -528,25 +528,27 @@ anthropic-version: 2023-06-01
 ### 模型目录（唯一有远端的一家）
 
 `GET https://ai-models.app.baizhi.cloud/api/anthropic/v1/models` →
-`{"data":[{"id":"deepseek-v4-pro","type":"model","display_name":"…","created_at":"…"}]}`（实测 45 个 id）。
+`{"data":[{"id":"deepseek-v4-pro","type":"model","display_name":"…","created_at":"…"}]}`（2026-12-24 实测 54 个 id）。
 
-远端**没有能力字段**（窗口、图片都没有），所以：
+远端**没有能力字段**（窗口、图片都没有）；2026-12-24 按重做标准整理成两张表（`src/baizhi/site.mjs`）：
 
-- 窗口从本地已知表补：满 1M 的 DeepSeek / Qwen 统一写 1,000,000（显示 1M）；不满 1M 的保留真实值并写 K tag（Kimi 262144→262K、GLM 202752→203K、MiniMax 204800→205K）；
-- 图片只给明确知道能看图的模型（当前已知表 6 条）；
-- 未知模型照常列出，但不声明窗口、不声明图片 —— 省略比谎报安全；
-- 远端失败退回 15 条内置表，**不返回空表**（空表会让用户的模型列表整片消失）。
+- `BAIZHI_KEEP_MODELS`（22 条，对外唯一列表，= `BAIZHI_KNOWN_MODELS`）：每厂商每系列只留最新 / 旗舰且上下文最大的一款 —— DeepSeek（V4 Pro / V4.1 Flash 1214 / Vision exp）、GLM（5.4 / 5.3-Flash）、Kimi（K3.1 Pro / K2.7 Code）、Qwen（4 Max / 3.7-Plus / 3.8-Flash）、MiniMax（M4 / M3.1-Flash）、MiMo（V2.5 Pro / V2 Flash）、Doubao（Seed 2.0 Pro / Seed 2.0 Code）、Grok（4.7）、GPT（6.3 Astra / 6.2 Sol / 6 Luna / 5.6 Terra）、混元 Hy3；
+- `BAIZHI_LEGACY_MODELS`（30 条）：被取代的更老同系列（含 `deepseek-v4.1-flash-1017` / `deepseek-flash`、`glm-5`、`kimi-k2.6`、`qwen3.6-plus` 等），**不进列表**，只保留作请求别名、回显归一与能力查表；
+- 远端目录缓存（按 Key 隔离，TTL 6 小时，原子写 + last-good 副本）只用来过滤精选表：远端仍下发的 keep 模型才列；远端没给但缓存缺失时回退内置精选表，**不返回空表**；更老 / 未知 / 内部条目（`bzmx*` / `pandawiki-*`）默认不列，要诊断远端全量设 `MAGPIE_BAIZHI_SHOW_ALL=1`（嵌入类始终排除）；
+- 命名：公开 id 无厂商前缀、带版本、不含斜杠；显示名必须含公开 id 字母数字串、不露 raw id / 带斜杠 id（`mimo` / `doubao` / `grok` 有品牌词，等于小写公开 id 的候选名不用）；
+- 上下文：满 1,000,000 统一写 `1,000,000`（显示 `1M`）；不满 1M 保留真实值并写 K tag（`Math.round(context/1000)+"K"`，如 Kimi K2.7 Code `262K`、Doubao Seed 2.0 Pro `229K`、Grok 4.7 `500K`）；本地表没写时向宿主模型库查（不猜），查不到就不写 `limit.context` / 不写 tag；
+- 图片只给有实测证据的模型（精选 `deepseek-v4-flash-vision-exp`、legacy `deepseek-v4.1-flash-1017`）；宿主模型库的模态是跨厂商汇总，不拿来标。
 
-**公开 id ↔ 上游 apiId（DeepSeek 版本对齐，2026-12-18）**：`BAIZHI_KNOWN_MODELS` 的 `id` 是 magpie 公开 id，`apiId` 是上游请求体里认的原始 id（省略时同 `id`），`aliases` 是旧公开 id（仍可作为请求键），`echoAliases` 是已知上游回声标签。出站时公开 id / 旧别名 / apiId 都映射回 `apiId`；响应 JSON/SSE 的 `model` 命中本次请求模型或已知回声标签时归一为公开 id，未知值透传。百智云 loader 调用共享 `rewriteResponseBody` 时显式传空的 `legacyIdsFn` / `fakeServedLabels`，避免 MonkeyCode 的旧 id / 假标签串到百智云另一个模型（`deepseek-flash` 同时是百智云上游原始 id 和 MonkeyCode 旧公开 id）。
+**公开 id ↔ 上游 apiId（DeepSeek 版本对齐，2026-12-18）**：`BAIZHI_KEEP_MODELS` / `BAIZHI_LEGACY_MODELS` 的 `id` 是 magpie 公开 id，`apiId` 是上游请求体里认的原始 id（省略时同 `id`），`aliases` 是旧公开 id（仍可作为请求键），`echoAliases` 是已知上游回声标签。出站时公开 id / 旧别名 / apiId（含 legacy）都映射回 `apiId`；响应 JSON/SSE 的 `model` 命中本次请求模型或已知回声标签时归一为公开 id，未知值透传。百智云 loader 调用共享 `rewriteResponseBody` 时显式传空的 `legacyIdsFn` / `fakeServedLabels`，避免 MonkeyCode 的旧 id / 假标签串到百智云另一个模型（`deepseek-flash` 同时是百智云上游原始 id 和 MonkeyCode 旧公开 id）。
 
 | 公开 id | 上游 apiId | 显示名 | 实际日期版本 | 依据与确定性 |
 |---|---|---|---|---|
 | `deepseek-v4.1-flash-1214` | `deepseek-v4-flash` | DeepSeek V4.1 Flash 1214 | 1214 | 2026-12-18 02:38:57 本机 `usage.jsonl:105164` + `routing/2026-12-18.jsonl:5799` 直发 `baizhi/deepseek-v4-flash`，响应 `model=deepseek-v4.1-flash-1214`（单次样本）；旧注释的 0731 无本地直证，且与 0.2.17 指纹 1017 及本次抓包不一致，已删 |
-| `deepseek-v4.1-flash-1017` | `deepseek-flash` | DeepSeek V4.1 Flash 1017 | 1017 | 2026-12-12 issue #20 实测多模态 `deepseek-v4.1-flash-1017`（input tokens 35 → 226，见 `src/baizhi/site.mjs` / `tests/baizhi.test.mjs`）；2026-11-04 0.2.17 指纹一致（`CHANGELOG.md:607`、`docs/monkeycode-model-billing.md:254-263`）。12-14 官方 `deepseek-flash` 别名口径改为最新 1214（`CHANGELOG.md:155-158`），百智云此 id 在 12-12 后无复测，**是否已切 1214 未验证**；后端若回 `deepseek-v4.1-flash-1214` 标签原样透传，不伪装成 1017 |
+| `deepseek-v4.1-flash-1017` | `deepseek-flash` | DeepSeek V4.1 Flash 1017 | 1017 | 2026-12-12 issue #20 实测多模态 `deepseek-v4.1-flash-1017`（input tokens 35 → 226，见 `src/baizhi/site.mjs` / `tests/baizhi.test.mjs`）；2026-11-04 0.2.17 指纹一致（`CHANGELOG.md:607`、`docs/monkeycode-model-billing.md:254-263`）。12-14 官方 `deepseek-flash` 别名口径改为最新 1214（`CHANGELOG.md:155-158`），百智云此 id 在 12-12 后无复测，**是否已切 1214 未验证**；后端若回 `deepseek-v4.1-flash-1214` 标签原样透传，不伪装成 1017。2026-12-24 起被 1214 取代，降为 legacy：不进列表，旧 id 仍可请求 / 回显归一 / 查能力（image 保留） |
 | `deepseek-v4-pro` | 同名 | DeepSeek V4 Pro | 未验证 | 无日期版本证据；2026-11-21..23 本机直发记录回显 `deepseek-v4-pro-202606`（月粒度标签，不是日期版本），仅把它加进 `echoAliases`，不改公开 id / 显示名 |
 | `deepseek-v4-flash-vision-exp` | 同名 | DeepSeek V4 Flash Vision (exp) | 未验证 | 无日期版本证据（仅有 2026-11-16 provider_test 200 记录），保留原 id / 显示名 / image 标记 |
 
-远端目录（`~/.cache/magpie/baizhi-models-__<hash>.json`）只出现上述 4 个 DeepSeek id，没有其它 DeepSeek id；旧公开 id `deepseek-v4-flash` / `deepseek-flash` 作为 `aliases` 继续接受请求并在回显时归一为新公开 id。
+远端目录（`~/.cache/magpie/baizhi-models-__<hash>.json`）与远端 `/models` 出现上述 4 个 DeepSeek id；对外列表只列 3 条 keep（1017 为 legacy，不进列表）；旧公开 id `deepseek-v4-flash` / `deepseek-flash` 作为 `aliases` 继续接受请求并在回显时归一到对应公开 id。
 
 ### 积分
 
@@ -563,12 +565,20 @@ anthropic-version: 2023-06-01
 用量：`GET /api/v1/user/wallet/app-credit-usage?period=week|month|year` → `items[].{period, call_count, credit}`
 （`period` 是**本地日历日**，所以「今天」也按本地时区算）。
 
-映射到 magpie：**三个钱包型窗口**（可用积分 / 每日积分 / 充值积分）+ **一个 `aside` 进度条窗口**（今日消耗）。
-今日消耗只上卡片，不参与路由排序（按量计费没有上限，路由只认钱包窗口）。
+映射到 magpie（一屏说清，与 MonkeyCode 卡片同一套窗口字段）：
 
-- 每日积分 / 充值积分**只在余额 > 0 时才画**（0 是"没有这一档"，画出来反而像额度用光了）；
-- 每日积分用官方 `runsOutAt` + `runsOut` 表达「零点过期」（`nextUtc8Midnight()`），不拼进 `display`；
-- 今日消耗标 `aside: true`：余额 > 0 时按「已用 / (余额 + 今日已扣)」画进度条，余额 ≤ 0 退回 `textOnly` 文字，路由从不读它。
+| 窗口 | 类型 | 内容 |
+|---|---|---|
+| 当前档位 | `textOnly`（放最前） | `百智云（按量计费） · N 条可用（内置表）` / `…（目录 M 条，其余为更老同系列 / 未精选）` |
+| 每日积分 | 钱包或 `textOnly` | 有余额：`balance` + `runsOutAt`（北京时间 0 点）+ `runsOut`；已领用完：`已领取 · 今日余额已用完（北京时间 0 点重置）`；没领：`平台未发放（今日还没领；…）` |
+| 可用积分 | 钱包 | `available_credit_cents / 100` |
+| 充值积分 | 钱包（仅 > 0） | `permanent_credit_cents / 100`；0 不占一行 |
+| 今日消耗 | `aside` 数量型或 `textOnly` | 可用 > 0 且分母 > 0：`amount` = 今日已扣、`limit` = 可用 + 今日已扣、单位积分（只上卡片画进度条，路由不读）；余额 ≤ 0 或流水接口失败：`textOnly` 文字（如 `3 积分 / 2 次调用`、`今日未扣积分`） |
+
+- 钱包与用量两条请求并行发；流水失败只少「今日消耗」一行，其它窗口照常，整张卡片不报错；
+- 每日积分永远有一行（此前仅在 `temporary > 0` 时才建，没领时卡片上完全看不到这一档）；
+- 百智云冷却（`src/baizhi/cooldown.mjs`）：429 按 `Retry-After`（缺省 60 秒）、403 风控从 30 秒起翻倍封顶 10 分钟、成功请求清零连击，按凭据哈希隔离且只在进程内；冷却期内 loader 本地直接回 429，不打上游；
+- 403 带 `TM.*` / 「网络繁忙」按网关风控 `kept`（`src/monkeycode/error-map.mjs`），不误判成登录失效。
 
 ## 8. 代码地图
 
@@ -586,8 +596,10 @@ anthropic-version: 2023-06-01
 | `src/monkeycode/catalog.mjs` | 模型目录缓存、`filterByTier` + 积分孪生去重、显示名 |
 | `src/monkeycode/browser-login.mjs` | 受控 Chromium + CDP 轮询（薄壳，实现在 `session-login`） |
 | `src/monkeycode-icon.mjs` / `src/baizhi-icon.mjs` | 官方图标（data URI） |
-| `src/baizhi/site.mjs` | 百智云常量与 15 条兜底模型 |
-| `src/baizhi/runtime.mjs` | 百智云九钩子装配（无 checkin）+ `acceptBrowserCookie` + 邀请码那格输入 |
+| `src/baizhi/site.mjs` | 百智云常量、22 条精选表与 30 条 legacy（命名 / 上下文 / 别名） |
+| `src/baizhi/runtime.mjs` | 百智云钩子装配（目录 / loader / usage / checkin）+ `acceptBrowserCookie` + 邀请码那格输入 |
+| `src/baizhi/catalog.mjs` | 百智云远端目录缓存（按 Key 隔离、TTL 6 小时、原子写、last-good、single-flight） |
+| `src/baizhi/cooldown.mjs` | 百智云账号级冷却（429 Retry-After、403 风控退避、按凭据哈希隔离） |
 | `src/baizhi/credits.mjs` | 钱包 / 用量 / 换 Key / 远端模型目录 |
 | `src/baizhi/phone-login.mjs` | 手机号验证码纯 API 登录（**入口已下线**，模块保留给单测与将来复用） |
 | `src/platform-http.mjs` | 三家共用的平台请求（cookie、信封、失败翻译、出站 UA） |
@@ -598,7 +610,7 @@ anthropic-version: 2023-06-01
 ## 9. 测试
 
 ```bash
-node --test               # 309 条，全部离线（需要网络的地方注入 fetchImpl）
+node --test               # 610 条，全部离线（需要网络的地方注入 fetchImpl）
 node scripts/check.mjs    # 49 条合规检查
 ```
 
@@ -613,3 +625,6 @@ node scripts/check.mjs    # 49 条合规检查
 - `tests/catalog.test.mjs` 锁计费目录契约（显示名、R1/R2/R3、逃生阀）。
 - `tests/monkeycode.test.mjs` 锁语义：签名公式与「改 body 签名跟着变」、prompt 提取顺序、凭据三种输入、
   cookie 归一、PoW 回归向量与解验证、信封解包、失败分类、额度窗口映射、loader 的请求改写。
+- `tests/baizhi-redo.test.mjs` 锁百智云重做契约：22 条精选表 + 30 条 legacy 的命名 / 上下文 / K tag / 图片证据、
+  远端目录默认过滤与 `MAGPIE_BAIZHI_SHOW_ALL=1`、卡片五窗口（档位 / 每日积分三态 / 今日消耗进度条与透支回退）、
+  账号级冷却单元与 loader 集成（本地 429 不打上游）、目录 last-good 兜底。

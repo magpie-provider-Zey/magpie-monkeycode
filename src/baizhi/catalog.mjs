@@ -31,14 +31,14 @@ export function baizhiCatalogPath(apiKey) {
   return join(cacheDir(), `baizhi-models-__${keyTag(apiKey)}.json`)
 }
 
-/**
- * 读缓存（只读文件，不发网络）。没有 / 损坏 / 空返回 undefined。
- * 过期时仍返回旧值（调用方会触发后台刷新，刷新失败也能继续用上一份）。
- */
-export function readRemoteCatalog(apiKey) {
-  if (typeof apiKey !== "string" || apiKey.trim().length === 0) return undefined
+/** last-good 副本：主文件坏掉 / 半截时仍能读出上一份好目录。 */
+export function baizhiLastGoodPath(apiKey) {
+  return `${baizhiCatalogPath(apiKey)}.last-good.json`
+}
+
+function parseCatalogFile(file) {
   try {
-    const parsed = JSON.parse(readFileSync(baizhiCatalogPath(apiKey), "utf8"))
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
     if (!Array.isArray(parsed?.models) || parsed.models.length === 0) return undefined
     const models = parsed.models
       .filter((model) => model !== null && typeof model === "object" && typeof model.id === "string" && model.id.trim().length > 0)
@@ -51,6 +51,16 @@ export function readRemoteCatalog(apiKey) {
   } catch {
     return undefined
   }
+}
+
+/**
+ * 读缓存（只读文件，不发网络）。没有 / 损坏 / 空返回 undefined。
+ * 主文件读不出时退回 last-good 副本；过期时仍返回旧值（调用方会触发后台刷新，
+ * 刷新失败也能继续用上一份）。
+ */
+export function readRemoteCatalog(apiKey) {
+  if (typeof apiKey !== "string" || apiKey.trim().length === 0) return undefined
+  return parseCatalogFile(baizhiCatalogPath(apiKey)) ?? parseCatalogFile(baizhiLastGoodPath(apiKey))
 }
 
 /** 缓存是否过期 / 不存在（用于决定要不要后台刷新）。 */
@@ -72,9 +82,14 @@ export function writeRemoteCatalog(apiKey, models, fetchedAt = Date.now()) {
   try {
     const file = baizhiCatalogPath(apiKey)
     mkdirSync(join(file, ".."), { recursive: true })
+    const text = `${JSON.stringify({ fetchedAt, models }, null, 2)}\n`
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(tmp, `${JSON.stringify({ fetchedAt, models }, null, 2)}\n`)
+    writeFileSync(tmp, text)
     renameSync(tmp, file)
+    // last-good 是一份同样原子写的副本：主文件损坏 / 半截时仍能读出上一份好目录。
+    const goodTmp = `${file}.good.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(goodTmp, text)
+    renameSync(goodTmp, baizhiLastGoodPath(apiKey))
     return true
   } catch {
     return false
