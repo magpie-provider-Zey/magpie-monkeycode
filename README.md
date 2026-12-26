@@ -11,7 +11,7 @@
 [![protocol](https://img.shields.io/badge/protocol-Anthropic-6ea8fe)](#通道)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-<sub>私人仓库 · 仅限受邀成员使用 · 基于 <code>MYCF711/magpie-monkeycode</code> 0.2.55 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
+<sub>非官方 · 独立分支 · 基于 <code>MYCF711/magpie-monkeycode</code> 0.2.55 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
 
 </div>
 
